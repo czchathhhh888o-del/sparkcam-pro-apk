@@ -1,0 +1,10 @@
+{
+  "name": "SparkCam Pro — Intelligent Camera for Tecno Spark 30 Pro",
+  "description": "Intelligent computational camera for Tecno Spark 30 Pro with up to 30x hybrid super-resolution zoom, continuous auto scene optimization, multi-frame Smart HDR, and iPhone-grade post-capture enhancement.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
