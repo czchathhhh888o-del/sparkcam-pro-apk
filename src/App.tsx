@@ -8,7 +8,13 @@ import {
   Globe,
   Grid3X3,
   ImagePlus,
+  Mic,
+  MicOff,
+  Pause,
+  Play,
   RefreshCw,
+  ScanFace,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   SwitchCamera,
@@ -26,17 +32,30 @@ import {
   createDefaultGradeParams,
 } from './lib/autoIntelligence';
 import {
+  detectPrimaryFace,
+  type DetectedFaceBox,
+} from './lib/faceTracker';
+import {
   LivePhotoRingBuffer,
   capturePostShutterLiveFrames,
 } from './lib/livePhotoEngine';
 import {
-  applyPhotonicPipeline,
+  getNativeCamera2Info,
+  type NativeCamera2Info,
+} from './lib/nativeBridge';
+import {
+  applyPhotonicPipelineAsync,
   canvasToDataUrl,
   captureBurstAndMerge,
   prepareCanvasFromDataUrl,
 } from './lib/photonicEngine';
+import {
+  ProVideoRecorder,
+  type RecordedVideoClip,
+} from './lib/videoRecorderEngine';
 import { IntelligencePanel } from './components/camera/IntelligencePanel';
 import { PhotoReviewModal } from './components/camera/PhotoReviewModal';
+import { VideoReviewModal } from './components/camera/VideoReviewModal';
 import { ZoomDialControl } from './components/camera/ZoomDialControl';
 import { GitHubApkModal } from './components/studio/GitHubApkModal';
 import type {
@@ -72,9 +91,9 @@ function loadSavedGallery(): CapturedPhotoItem[] {
 }
 
 function saveGallerySafely(items: CapturedPhotoItem[]) {
-  // Keep liveFrames only on newest 2 items to fit neatly in mobile localStorage quota
-  let slice = items.slice(0, 8).map((item, idx) =>
-    idx < 2 ? item : { ...item, liveFrames: undefined }
+  // Keep max 4 saved items and liveFrames only on newest item to avoid mobile localStorage stalls
+  let slice = items.slice(0, 4).map((item, idx) =>
+    idx === 0 ? item : { ...item, liveFrames: undefined }
   );
   while (slice.length > 0) {
     try {
@@ -117,12 +136,12 @@ export function App() {
   const [zoom, setZoom] = useState<number>(1);
   const [torchOn, setTorchOn] = useState<boolean>(false);
   const [showGrid, setShowGrid] = useState<boolean>(true);
-  const [livePhotoEnabled, setLivePhotoEnabled] = useState<boolean>(true);
+  const [livePhotoEnabled, setLivePhotoEnabled] = useState<boolean>(false);
   const [timerSec, setTimerSec] = useState<0 | 3 | 10>(0);
   const [countdown, setCountdown] = useState<number | null>(null);
 
   const [autoIntelligence, setAutoIntelligence] = useState<boolean>(true);
-  const [aiProGrade, setAiProGrade] = useState<boolean>(true);
+  const [aiProGrade, setAiProGrade] = useState<boolean>(false);
   const [manualEvOffset, setManualEvOffset] = useState<number>(0);
   const [manualParams, setManualParams] = useState<PhotonicGradeParams>(() =>
     createDefaultGradeParams('photo', 'standard')
@@ -137,12 +156,26 @@ export function App() {
   const [horizonDeg, setHorizonDeg] = useState<number | null>(null);
 
   const [captureStage, setCaptureStage] = useState<string | null>(null);
+  const [bgProcessingCount, setBgProcessingCount] = useState<number>(0);
   const [shutterFlash, setShutterFlash] = useState<boolean>(false);
   const [photos, setPhotos] = useState<CapturedPhotoItem[]>(() => loadSavedGallery());
   const [reviewPhoto, setReviewPhoto] = useState<CapturedPhotoItem | null>(null);
+  const [recordedClip, setRecordedClip] = useState<RecordedVideoClip | null>(null);
   const [mobileSheetOpen, setMobileSheetOpen] = useState<boolean>(false);
   const [apkModalOpen, setApkModalOpen] = useState<boolean>(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  // Face Auto-Focus & Smart Portrait Bokeh Lock
+  const [faceAfEnabled, setFaceAfEnabled] = useState<boolean>(true);
+  const [detectedFace, setDetectedFace] = useState<DetectedFaceBox | null>(null);
+
+  // Pro Video Mode State
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [recordElapsedSec, setRecordElapsedSec] = useState<number>(0);
+  const [videoAudioEnabled, setVideoAudioEnabled] = useState<boolean>(true);
+  const [videoEisEnabled, setVideoEisEnabled] = useState<boolean>(true);
+  const [nativeCamera2, setNativeCamera2] = useState<NativeCamera2Info | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -153,13 +186,23 @@ export function App() {
   const pinchStartZoomRef = useRef<number>(1);
   const focusTimerRef = useRef<number | null>(null);
   const liveRingRef = useRef<LivePhotoRingBuffer | null>(null);
+  const videoRecorderRef = useRef<ProVideoRecorder | null>(null);
 
   const copy = useMemo(() => getCopy(lang), [lang]);
 
   useEffect(() => {
     if (!liveRingRef.current) {
-      liveRingRef.current = new LivePhotoRingBuffer(12);
+      liveRingRef.current = new LivePhotoRingBuffer(8);
     }
+    if (!videoRecorderRef.current) {
+      videoRecorderRef.current = new ProVideoRecorder();
+    }
+    const cam2 = getNativeCamera2Info();
+    if (cam2) setNativeCamera2(cam2);
+
+    return () => {
+      videoRecorderRef.current?.cancel();
+    };
   }, []);
 
   useEffect(() => {
@@ -170,8 +213,12 @@ export function App() {
     }
   }, [lang]);
 
+  // Defer localStorage serialization so saving never freezes the UI right after capture
   useEffect(() => {
-    saveGallerySafely(photos);
+    const saveTimer = window.setTimeout(() => {
+      saveGallerySafely(photos);
+    }, 150);
+    return () => window.clearTimeout(saveTimer);
   }, [photos]);
 
   const showToast = useCallback((msg: string, ms = 3200) => {
@@ -214,8 +261,19 @@ export function App() {
           audio: false,
           video: {
             facingMode: { ideal: targetFacing },
-            width: { ideal: 4096 },
-            height: { ideal: 3072 },
+            width: { ideal: 1920 },
+            height: { ideal: 1440 },
+            aspectRatio: { ideal: 4 / 3 },
+            frameRate: { ideal: 60, min: 30 },
+          },
+        },
+        {
+          audio: false,
+          video: {
+            facingMode: { ideal: targetFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 960 },
+            aspectRatio: { ideal: 4 / 3 },
             frameRate: { ideal: 30 },
           },
         },
@@ -339,11 +397,18 @@ export function App() {
     };
   }, [facingMode, startCamera, stopCameraStream]);
 
-  // Electronic Horizon Level
+  // Electronic Horizon Level (throttled so sensor events do not cause 60Hz re-renders)
   useEffect(() => {
+    let lastUpdate = 0;
     const onOrientation = (ev: DeviceOrientationEvent) => {
+      const now = performance.now();
+      if (now - lastUpdate < 120) return;
       if (typeof ev.gamma === 'number' && typeof ev.beta === 'number') {
-        setHorizonDeg(clamp(Math.round(ev.gamma * 10) / 10, -45, 45));
+        lastUpdate = now;
+        const deg = clamp(Math.round(ev.gamma * 2) / 2, -45, 45);
+        setHorizonDeg((prev) =>
+          prev === null || Math.abs(prev - deg) >= 0.5 ? deg : prev
+        );
       }
     };
     window.addEventListener('deviceorientation', onOrientation);
@@ -354,56 +419,53 @@ export function App() {
   const hwZoom = clamp(zoom, capabilities?.minZoom ?? 1, maxHwZoom);
   const digitalZoom = zoom >= 1 ? Math.max(1, zoom / hwZoom) : 1;
 
-  // Live viewfinder CSS preview filter reflecting real-time Photonic auto-adjustments
-  const livePreviewParams =
-    autoIntelligence && telemetry ? telemetry.recommendedParams : manualParams;
-  const liveBrightness = clamp(1 + livePreviewParams.exposureEv * 0.24, 0.72, 1.38);
-  const liveContrast = clamp(1 + livePreviewParams.contrast * 0.45, 0.88, 1.28);
-  const liveSaturate = clamp(1 + livePreviewParams.vibrance * 0.55, 0.85, 1.35);
-  const liveSepia =
-    livePreviewParams.warmth > 0 ? clamp(livePreviewParams.warmth * 0.35, 0, 0.14) : 0;
-  const liveFilterCss = `brightness(${liveBrightness}) contrast(${liveContrast}) saturate(${liveSaturate}) sepia(${liveSepia})`;
-
-  // Apply real hardware zoom & exposure compensation
+  // Apply real hardware zoom ONLY when zoom changes (prevents Camera2 HAL stutter)
   useEffect(() => {
     const track = trackRef.current;
-    if (!track || cameraState !== 'active' || !capabilities) return;
+    if (!track || cameraState !== 'active' || !capabilities?.supportsZoom) return;
 
-    const adv: Record<string, unknown> = {};
-    if (capabilities.supportsZoom) {
-      adv.zoom = clamp(zoom, capabilities.minZoom, capabilities.maxZoom);
-    }
-    if (capabilities.supportsExposureComp) {
-      const targetEv =
-        autoIntelligence && telemetry
-          ? telemetry.recommendedParams.exposureEv
-          : manualEvOffset;
-      adv.exposureCompensation = clamp(
-        targetEv,
-        capabilities.minExposure,
-        capabilities.maxExposure
-      );
-    }
-    if (Object.keys(adv).length > 0) {
-      void track
-        .applyConstraints({ advanced: [adv as MediaTrackConstraintSet] })
-        .catch(() => {
-          // ignore transient constraint rejections
-        });
-    }
-  }, [
-    zoom,
-    capabilities,
-    cameraState,
-    autoIntelligence,
-    telemetry?.recommendedParams.exposureEv,
-    manualEvOffset,
-  ]);
+    void track
+      .applyConstraints({
+        advanced: [
+          {
+            zoom: clamp(zoom, capabilities.minZoom, capabilities.maxZoom),
+          } as MediaTrackConstraintSet,
+        ],
+      })
+      .catch(() => {
+        // ignore transient constraint rejections
+      });
+  }, [zoom, capabilities, cameraState]);
 
-  // Continuous Scene Analysis + Telephoto Minimap (260ms)
+  // Apply exposure compensation ONLY when user adjusts EV slider manually
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track || cameraState !== 'active' || !capabilities?.supportsExposureComp) {
+      return;
+    }
+
+    void track
+      .applyConstraints({
+        advanced: [
+          {
+            exposureCompensation: clamp(
+              manualEvOffset,
+              capabilities.minExposure,
+              capabilities.maxExposure
+            ),
+          } as MediaTrackConstraintSet,
+        ],
+      })
+      .catch(() => {
+        // ignore transient constraint rejections
+      });
+  }, [manualEvOffset, capabilities, cameraState]);
+
+  // Lightweight Scene Analysis + Telephoto Minimap (900ms, only re-renders on meaningful change)
   useEffect(() => {
     if (cameraState !== 'active') return;
     const interval = window.setInterval(() => {
+      if (captureStage) return;
       const video = videoRef.current;
       if (!video || video.readyState < 2 || video.videoWidth === 0) return;
 
@@ -415,7 +477,17 @@ export function App() {
         manualEvOffset
       );
       if (nextTelemetry) {
-        setTelemetry(nextTelemetry);
+        setTelemetry((prev) => {
+          if (
+            !prev ||
+            prev.scene !== nextTelemetry.scene ||
+            Math.abs(nextTelemetry.meanLuma - prev.meanLuma) > 6 ||
+            Math.abs(nextTelemetry.sharpnessScore - prev.sharpnessScore) > 8
+          ) {
+            return nextTelemetry;
+          }
+          return prev;
+        });
       }
 
       if (zoom >= 4.5 && pipCanvasRef.current) {
@@ -425,28 +497,64 @@ export function App() {
           pCtx.drawImage(video, 0, 0, pip.width, pip.height);
         }
       }
-    }, 260);
+    }, 900);
 
     return () => window.clearInterval(interval);
-  }, [cameraState, mode, styleId, zoom, manualEvOffset]);
+  }, [cameraState, captureStage, mode, styleId, zoom, manualEvOffset]);
 
-  // Continuous Live Photo Ring Buffer Recorder (~10fps while LIVE is enabled)
+  // Zero-lag Live Photo Ring Buffer Recorder (pooled canvas copy at 4fps, JPEG encode only on shutter)
   useEffect(() => {
-    if (cameraState !== 'active' || !livePhotoEnabled) return;
+    if (cameraState !== 'active' || !livePhotoEnabled || mode === 'video') return;
     const liveInterval = window.setInterval(() => {
       if (captureStage) return;
       const video = videoRef.current;
       if (!video || video.readyState < 2 || video.videoWidth === 0) return;
-      liveRingRef.current?.pushFrame(
-        video,
-        digitalZoom,
-        facingMode === 'user',
-        liveFilterCss
-      );
-    }, 105);
+      liveRingRef.current?.pushFrame(video, digitalZoom, facingMode === 'user');
+    }, 250);
 
     return () => window.clearInterval(liveInterval);
-  }, [cameraState, livePhotoEnabled, captureStage, digitalZoom, facingMode, liveFilterCss]);
+  }, [cameraState, livePhotoEnabled, mode, captureStage, digitalZoom, facingMode]);
+
+  // Face Auto-Focus & Portrait Bokeh Tracking (650ms lightweight scan)
+  useEffect(() => {
+    if (cameraState !== 'active' || isRecording || (!faceAfEnabled && mode !== 'portrait')) {
+      setDetectedFace(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) return;
+      void detectPrimaryFace(video, facingMode === 'user').then((face) => {
+        if (!cancelled) {
+          setDetectedFace(face);
+        }
+      });
+    }, 650);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [cameraState, faceAfEnabled, mode, facingMode, isRecording]);
+
+  // Pro Video Elapsed Timer
+  useEffect(() => {
+    if (!isRecording || isPaused) return;
+    const tId = window.setInterval(() => {
+      setRecordElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(tId);
+  }, [isRecording, isPaused]);
+
+  // Cleanly stop active video recording when switching away from video mode
+  useEffect(() => {
+    if (mode !== 'video' && isRecording) {
+      videoRecorderRef.current?.cancel();
+      setIsRecording(false);
+      setIsPaused(false);
+      setRecordElapsedSec(0);
+    }
+  }, [mode, isRecording]);
 
   useEffect(() => {
     setManualParams((prev) => ({
@@ -536,7 +644,7 @@ export function App() {
       const nextZoom = clamp(
         Math.round(pinchStartZoomRef.current * ratio * 10) / 10,
         0.6,
-        50
+        12
       );
       setZoom(nextZoom);
     }
@@ -555,133 +663,32 @@ export function App() {
       height: number,
       startTime: number,
       preLiveFrames: string[] = [],
-      postLiveFrames: string[] = []
+      postLiveFrames: string[] = [],
+      openReviewWhenDone = false
     ) => {
+      const photoId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const activeParams: PhotonicGradeParams =
         autoIntelligence && telemetry
           ? { ...telemetry.recommendedParams }
           : { ...manualParams };
 
-      setCaptureStage(copy.enhancingPhotonic);
-      // Yield 1 tick so UI feedback paints instantaneously before DSP loop
-      await new Promise((r) => setTimeout(r, 0));
-
-      let finalCanvas = applyPhotonicPipeline(mergedCanvas, activeParams, {
-        x: focusBox.x,
-        y: focusBox.y,
-      });
-
-      let usedParams = activeParams;
-      let aiUsed = false;
-      let aiNoteEn: string | undefined;
-      let aiNoteUr: string | undefined;
-
-      if (aiProGrade) {
-        setCaptureStage(copy.enhancingAi);
-        try {
-          const previewW = Math.min(640, mergedCanvas.width);
-          const previewH = Math.round(
-            (previewW / mergedCanvas.width) * mergedCanvas.height
-          );
-          const previewCanvas = document.createElement('canvas');
-          previewCanvas.width = previewW;
-          previewCanvas.height = previewH;
-          previewCanvas
-            .getContext('2d')
-            ?.drawImage(mergedCanvas, 0, 0, previewW, previewH);
-          const previewDataUrl = previewCanvas.toDataURL('image/jpeg', 0.8);
-
-          const res = await fetch('/api/camera/ai-enhance', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              imageBase64: previewDataUrl,
-              mimeType: 'image/jpeg',
-              mode,
-              zoomFactor: zoom,
-              currentParams: activeParams,
-            }),
-          });
-
-          if (res.ok) {
-            const aiProfile = (await res.json()) as {
-              exposureEv: number;
-              highlightRecovery: number;
-              shadowLift: number;
-              contrast: number;
-              clarity: number;
-              sharpness: number;
-              denoise: number;
-              warmth: number;
-              tint: number;
-              vibrance: number;
-              noteEn: string;
-              noteUr: string;
-            };
-            usedParams = {
-              ...activeParams,
-              exposureEv: clamp(
-                activeParams.exposureEv * 0.35 + aiProfile.exposureEv * 0.65,
-                -1.3,
-                1.3
-              ),
-              highlightRecovery: aiProfile.highlightRecovery,
-              shadowLift: aiProfile.shadowLift,
-              contrast: aiProfile.contrast,
-              clarity: aiProfile.clarity,
-              sharpness: Math.max(activeParams.sharpness, aiProfile.sharpness),
-              denoise: Math.max(activeParams.denoise, aiProfile.denoise),
-              warmth: aiProfile.warmth,
-              tint: aiProfile.tint,
-              vibrance: aiProfile.vibrance,
-            };
-            finalCanvas = applyPhotonicPipeline(mergedCanvas, usedParams, {
-              x: focusBox.x,
-              y: focusBox.y,
-            });
-            aiUsed = true;
-            aiNoteEn = aiProfile.noteEn;
-            aiNoteUr = aiProfile.noteUr;
-          } else {
-            const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-            if (errBody.error) {
-              showToast(`Local Photonic applied (${errBody.error})`, 3600);
-            }
+      const rawDataUrl = canvasToDataUrl(rawCanvas, 0.94);
+      const isNight = mode === 'night' || telemetry?.scene === 'low-light';
+      const faceRegion = detectedFace
+        ? {
+            x: detectedFace.cx,
+            y: detectedFace.cy,
+            rx: detectedFace.w * 0.52,
+            ry: detectedFace.h * 0.58,
           }
-        } catch {
-          // Offline fallback keeps crisp local Photonic output
-        }
-      }
+        : { x: focusBox.x, y: focusBox.y };
 
-      const rawDataUrl = canvasToDataUrl(rawCanvas, 0.9);
-      const enhancedDataUrl = canvasToDataUrl(finalCanvas, 0.95);
-      const elapsedMs = Math.round(performance.now() - startTime);
-
-      // Build complete Live Photo sequence anchored on enhanced middle frame
-      let combinedLiveFrames: string[] | undefined;
-      if (preLiveFrames.length > 0 || postLiveFrames.length > 0) {
-        const anchorCanvas = document.createElement('canvas');
-        const lw = Math.min(640, finalCanvas.width);
-        const lh = Math.round((lw / finalCanvas.width) * finalCanvas.height);
-        anchorCanvas.width = lw;
-        anchorCanvas.height = lh;
-        anchorCanvas.getContext('2d')?.drawImage(finalCanvas, 0, 0, lw, lh);
-        const anchorThumb = anchorCanvas.toDataURL('image/jpeg', 0.8);
-        combinedLiveFrames = [
-          ...preLiveFrames,
-          anchorThumb,
-          anchorThumb,
-          ...postLiveFrames,
-        ];
-      }
-
-      const newPhoto: CapturedPhotoItem = {
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      // Push instant raw shot so user sees capture feedback immediately with ZERO UI freeze
+      const instantPlaceholder: CapturedPhotoItem = {
+        id: photoId,
         createdAt: Date.now(),
         rawDataUrl,
-        enhancedDataUrl,
-        liveFrames: combinedLiveFrames,
-        liveFps: 11,
+        enhancedDataUrl: rawDataUrl,
         width,
         height,
         zoomFactor: zoom,
@@ -689,31 +696,156 @@ export function App() {
         styleId,
         scene: telemetry?.scene ?? 'balanced',
         burstFramesUsed,
-        processingMs: elapsedMs,
-        aiEnhanced: aiUsed,
-        aiNoteEn:
-          aiNoteEn ??
-          (telemetry?.autoSummaryEn || 'Smart HDR 5 & multi-frame sharpness applied.'),
-        aiNoteUr:
-          aiNoteUr ??
-          (telemetry?.autoSummaryUr ||
-            'اسمارٹ ایچ ڈی آر اور ملٹی فریم شارپنس خودکار لگائی گئی۔'),
-        gradeParams: usedParams,
+        processingMs: 0,
+        aiEnhanced: false,
+        aiNoteEn: copy.bgProcessing,
+        aiNoteUr: copy.bgProcessing,
+        gradeParams: activeParams,
       };
+      setPhotos((prev) => [instantPlaceholder, ...prev].slice(0, 12));
+      setBgProcessingCount((c) => c + 1);
 
-      setPhotos((prev) => [newPhoto, ...prev].slice(0, 12));
-      setReviewPhoto(newPhoto);
+      try {
+        let usedParams = activeParams;
+        let aiUsed = false;
+        let aiNoteEn: string | undefined;
+        let aiNoteUr: string | undefined;
+
+        if (aiProGrade) {
+          try {
+            const previewW = Math.min(640, mergedCanvas.width);
+            const previewH = Math.round(
+              (previewW / mergedCanvas.width) * mergedCanvas.height
+            );
+            const previewCanvas = document.createElement('canvas');
+            previewCanvas.width = previewW;
+            previewCanvas.height = previewH;
+            previewCanvas
+              .getContext('2d')
+              ?.drawImage(mergedCanvas, 0, 0, previewW, previewH);
+            const previewDataUrl = previewCanvas.toDataURL('image/jpeg', 0.78);
+
+            const res = await fetch('/api/camera/ai-enhance', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: AbortSignal.timeout(4000),
+              body: JSON.stringify({
+                imageBase64: previewDataUrl,
+                mimeType: 'image/jpeg',
+                mode,
+                zoomFactor: zoom,
+                currentParams: activeParams,
+              }),
+            });
+
+            if (res.ok) {
+              const aiProfile = (await res.json()) as {
+                exposureEv: number;
+                highlightRecovery: number;
+                shadowLift: number;
+                contrast: number;
+                clarity: number;
+                sharpness: number;
+                denoise: number;
+                warmth: number;
+                tint: number;
+                vibrance: number;
+                noteEn: string;
+                noteUr: string;
+              };
+              usedParams = {
+                ...activeParams,
+                exposureEv: clamp(
+                  activeParams.exposureEv * 0.4 + aiProfile.exposureEv * 0.6,
+                  -0.75,
+                  0.75
+                ),
+                highlightRecovery: clamp(aiProfile.highlightRecovery, 0.1, 0.72),
+                shadowLift: clamp(aiProfile.shadowLift, 0.08, 0.68),
+                contrast: clamp(aiProfile.contrast, -0.1, 0.34),
+                clarity: clamp(aiProfile.clarity, 0.14, 0.6),
+                sharpness: clamp(aiProfile.sharpness, 0.3, 0.85),
+                denoise: clamp(aiProfile.denoise, 0.12, 0.78),
+                warmth: clamp(aiProfile.warmth, -0.16, 0.16),
+                tint: clamp(aiProfile.tint, -0.06, 0.06),
+                vibrance:
+                  styleId === 'film-noir'
+                    ? -1.0
+                    : clamp(aiProfile.vibrance, 0, 0.38),
+              };
+              aiUsed = true;
+              aiNoteEn = aiProfile.noteEn;
+              aiNoteUr = aiProfile.noteUr;
+            }
+          } catch {
+            // Offline/timeout fallback uses crisp local Photonic DSP
+          }
+        }
+
+        // Run heavy pixel DSP inside background Web Worker (0ms main-thread block!)
+        const finalCanvas = await applyPhotonicPipelineAsync(
+          mergedCanvas,
+          usedParams,
+          faceRegion,
+          isNight
+        );
+
+        const enhancedDataUrl = canvasToDataUrl(finalCanvas, 0.98);
+        const elapsedMs = Math.round(performance.now() - startTime);
+
+        let combinedLiveFrames: string[] | undefined;
+        if (preLiveFrames.length > 0 || postLiveFrames.length > 0) {
+          const anchorCanvas = document.createElement('canvas');
+          const lw = Math.min(480, finalCanvas.width);
+          const lh = Math.round((lw / finalCanvas.width) * finalCanvas.height);
+          anchorCanvas.width = lw;
+          anchorCanvas.height = lh;
+          anchorCanvas.getContext('2d')?.drawImage(finalCanvas, 0, 0, lw, lh);
+          const anchorThumb = anchorCanvas.toDataURL('image/jpeg', 0.76);
+          combinedLiveFrames = [
+            ...preLiveFrames,
+            anchorThumb,
+            anchorThumb,
+            ...postLiveFrames,
+          ];
+        }
+
+        const finalized: CapturedPhotoItem = {
+          ...instantPlaceholder,
+          enhancedDataUrl,
+          liveFrames: combinedLiveFrames,
+          liveFps: 8,
+          processingMs: elapsedMs,
+          aiEnhanced: aiUsed,
+          aiNoteEn:
+            aiNoteEn ??
+            (telemetry?.autoSummaryEn || 'Smart HDR 5 & multi-frame sharpness applied.'),
+          aiNoteUr:
+            aiNoteUr ??
+            (telemetry?.autoSummaryUr ||
+              'اسمارٹ ایچ ڈی آر اور ملٹی فریم شارپنس خودکار لگائی گئی۔'),
+          gradeParams: usedParams,
+        };
+
+        setPhotos((prev) =>
+          prev.map((p) => (p.id === photoId ? finalized : p))
+        );
+        if (openReviewWhenDone) {
+          setReviewPhoto(finalized);
+        }
+      } finally {
+        setBgProcessingCount((c) => Math.max(0, c - 1));
+      }
     },
     [
       aiProGrade,
       autoIntelligence,
-      copy.enhancingAi,
-      copy.enhancingPhotonic,
+      copy.bgProcessing,
+      detectedFace,
       focusBox.x,
       focusBox.y,
       manualParams,
       mode,
-      showToast,
       styleId,
       telemetry,
       zoom,
@@ -726,18 +858,23 @@ export function App() {
 
     const startTime = performance.now();
     setShutterFlash(true);
-    window.setTimeout(() => setShutterFlash(false), 120);
-    setCaptureStage(livePhotoEnabled ? copy.capturingLive : copy.capturingBurst);
+    window.setTimeout(() => setShutterFlash(false), 100);
+    // Only show brief capture label during burst/live read; DSP runs in background!
+    if (livePhotoEnabled || mode === 'night') {
+      setCaptureStage(livePhotoEnabled ? copy.capturingLive : copy.capturingBurst);
+    }
 
     try {
       const preLiveFrames = livePhotoEnabled
-        ? (liveRingRef.current?.getSnapshot() ?? [])
+        ? (liveRingRef.current?.encodeSnapshot() ?? [])
         : [];
 
       const burstCount =
-        mode === 'night' || telemetry?.scene === 'low-light' || zoom >= 3.5
-          ? 7
-          : 4;
+        mode === 'night'
+          ? 3
+          : telemetry?.scene === 'low-light' || digitalZoom >= 2
+            ? 2
+            : 1;
 
       const captured = await captureBurstAndMerge({
         video,
@@ -752,13 +889,14 @@ export function App() {
             video,
             digitalZoom,
             facingMode === 'user',
-            liveFilterCss,
-            8,
-            60
+            5,
+            80
           )
         : [];
 
-      await runPostCaptureEnhancement(
+      setCaptureStage(null);
+      // Dispatch enhancement to Web Worker in background so shutter is instantly ready again!
+      void runPostCaptureEnhancement(
         captured.rawCanvas,
         captured.mergedCanvas,
         captured.burstFramesUsed,
@@ -766,14 +904,14 @@ export function App() {
         captured.height,
         startTime,
         preLiveFrames,
-        postLiveFrames
+        postLiveFrames,
+        false
       );
     } catch (err) {
+      setCaptureStage(null);
       showToast(
         err instanceof Error ? err.message : 'Capture failed — please try again'
       );
-    } finally {
-      setCaptureStage(null);
     }
   }, [
     cameraState,
@@ -782,16 +920,68 @@ export function App() {
     copy.capturingLive,
     digitalZoom,
     facingMode,
-    liveFilterCss,
     livePhotoEnabled,
     mode,
     runPostCaptureEnhancement,
     showToast,
     telemetry?.scene,
-    zoom,
   ]);
 
+  const handleToggleVideoRecord = useCallback(async () => {
+    if (cameraState !== 'active' || !streamRef.current) return;
+
+    if (isRecording) {
+      try {
+        const clip = await videoRecorderRef.current?.stop();
+        setIsRecording(false);
+        setIsPaused(false);
+        setRecordElapsedSec(0);
+        if (clip) {
+          setRecordedClip(clip);
+        }
+      } catch (err) {
+        setIsRecording(false);
+        setIsPaused(false);
+        setRecordElapsedSec(0);
+        showToast(err instanceof Error ? err.message : 'Video save failed');
+      }
+      return;
+    }
+
+    try {
+      setRecordElapsedSec(0);
+      setIsPaused(false);
+      await videoRecorderRef.current?.start({
+        videoStream: streamRef.current,
+        includeAudio: videoAudioEnabled,
+        highBitrate: true,
+        videoWidth: videoRef.current?.videoWidth || 1920,
+        videoHeight: videoRef.current?.videoHeight || 1080,
+      });
+      setIsRecording(true);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Could not start video recording'
+      );
+    }
+  }, [cameraState, isRecording, showToast, videoAudioEnabled]);
+
+  function handleTogglePauseVideo() {
+    if (!isRecording || !videoRecorderRef.current) return;
+    if (isPaused) {
+      videoRecorderRef.current.resume();
+      setIsPaused(false);
+    } else {
+      videoRecorderRef.current.pause();
+      setIsPaused(true);
+    }
+  }
+
   function handleShutterClick() {
+    if (mode === 'video') {
+      void handleToggleVideoRecord();
+      return;
+    }
     if (captureStage || countdown !== null) return;
     if (cameraState !== 'active') {
       fileInputRef.current?.click();
@@ -838,7 +1028,10 @@ export function App() {
         1,
         prepared.width,
         prepared.height,
-        startTime
+        startTime,
+        [],
+        [],
+        true
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not enhance image');
@@ -964,6 +1157,50 @@ export function App() {
                 <Flashlight className="w-4 h-4" />
               </button>
 
+              {mode !== 'video' ? (
+                <button
+                  type="button"
+                  onClick={() => setFaceAfEnabled((v) => !v)}
+                  aria-label="Toggle Face Auto-Focus"
+                  className={`min-w-[44px] min-h-[44px] px-2.5 rounded-full text-[10px] font-mono-num font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                    faceAfEnabled
+                      ? 'bg-[#F59E0B] text-black'
+                      : 'bg-black/45 text-white/75 hover:bg-black/70'
+                  }`}
+                >
+                  <ScanFace className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{faceAfEnabled ? copy.faceLockOn : copy.faceLockOff}</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setVideoAudioEnabled((v) => !v)}
+                    aria-label="Toggle video microphone"
+                    className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                      videoAudioEnabled
+                        ? 'bg-[#F59E0B] text-black'
+                        : 'bg-black/45 text-white/75 hover:bg-black/70'
+                    }`}
+                  >
+                    {videoAudioEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVideoEisEnabled((v) => !v)}
+                    aria-label="Toggle video stabilization"
+                    className={`min-w-[44px] min-h-[44px] px-2.5 rounded-full text-[10px] font-mono-num font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                      videoEisEnabled
+                        ? 'bg-[#F59E0B] text-black'
+                        : 'bg-black/45 text-white/75 hover:bg-black/70'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>{videoEisEnabled ? copy.eisOn : copy.eisOff}</span>
+                  </button>
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={() => setLivePhotoEnabled((v) => !v)}
@@ -1009,13 +1246,29 @@ export function App() {
             </div>
 
             <div className="text-right min-w-0">
-              <div className="text-xs font-medium text-[#F59E0B] truncate">
-                {lang === 'ur' ? sceneInfo.ur : sceneInfo.en}
-              </div>
-              <div className="text-[11px] font-mono-num text-white/75 truncate">
-                {zoom.toFixed(1)}× · {telemetry ? `${telemetry.colorTempKelvin}K` : 'Auto'} ·{' '}
-                {capabilities ? `${capabilities.maxWidth}×${capabilities.maxHeight}` : 'HDR'}
-              </div>
+              {isRecording ? (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-600 text-white font-mono-num text-xs font-bold">
+                  <span className={`w-2 h-2 rounded-full bg-white ${isPaused ? 'opacity-50' : 'animate-pulse'}`} />
+                  <span>
+                    {String(Math.floor(recordElapsedSec / 60)).padStart(2, '0')}:
+                    {String(recordElapsedSec % 60).padStart(2, '0')}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="text-xs font-medium text-[#F59E0B] truncate">
+                    {lang === 'ur' ? sceneInfo.ur : sceneInfo.en}
+                  </div>
+                  <div className="text-[11px] font-mono-num text-white/75 truncate">
+                    {zoom.toFixed(1)}× · {telemetry ? `${telemetry.colorTempKelvin}K` : 'Auto'} ·{' '}
+                    {nativeCamera2
+                      ? `CAM2 ${nativeCamera2.maxFps}fps`
+                      : capabilities
+                        ? `${capabilities.maxWidth}×${capabilities.maxHeight}`
+                        : 'HDR'}
+                  </div>
+                </>
+              )}
             </div>
           </div>
 
@@ -1032,14 +1285,38 @@ export function App() {
               autoPlay
               playsInline
               muted
-              className={`w-full h-full object-cover transition-transform duration-150 ${
+              className={`w-full h-full object-cover ${
                 cameraState === 'active' ? 'opacity-100' : 'opacity-0'
               }`}
               style={{
-                transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${digitalZoom})`,
-                filter: liveFilterCss,
+                transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${digitalZoom * (mode === 'video' && videoEisEnabled ? 1.08 : 1)}) translateZ(0)`,
+                willChange: 'transform',
               }}
             />
+
+            {cameraState === 'active' && detectedFace && !isRecording && (
+              <div
+                aria-hidden="true"
+                className="absolute z-20 pointer-events-none border-2 border-[#F59E0B]/85 rounded-lg transition-all duration-150"
+                style={{
+                  left: `${(detectedFace.cx - detectedFace.w / 2) * 100}%`,
+                  top: `${(detectedFace.cy - detectedFace.h / 2) * 100}%`,
+                  width: `${detectedFace.w * 100}%`,
+                  height: `${detectedFace.h * 100}%`,
+                }}
+              >
+                <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/70 text-[9px] font-mono-num text-[#F59E0B] whitespace-nowrap">
+                  {detectedFace.isHardware ? 'FACE AF' : 'SUBJECT AF'}
+                </span>
+              </div>
+            )}
+
+            {bgProcessingCount > 0 && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-lg bg-black/75 border border-white/15 text-[11px] font-medium text-[#F59E0B] flex items-center gap-1.5 pointer-events-none">
+                <RefreshCw className="w-3 h-3 animate-spin" />
+                <span>{copy.bgProcessing}</span>
+              </div>
+            )}
 
             {shutterFlash && (
               <div
@@ -1133,7 +1410,7 @@ export function App() {
             )}
 
             {captureStage && (
-              <div className="absolute inset-0 z-30 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-6 text-center">
+              <div className="absolute inset-0 z-30 bg-black/70 flex flex-col items-center justify-center gap-3 p-6 text-center">
                 <RefreshCw className="w-8 h-8 text-[#F59E0B] animate-spin" />
                 <p className="text-sm font-medium text-white">{captureStage}</p>
               </div>
@@ -1255,11 +1532,15 @@ export function App() {
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
                     />
-                    {photos[0].liveFrames && photos[0].liveFrames.length > 2 && (
+                    {bgProcessingCount > 0 ? (
+                      <span className="absolute inset-0 bg-black/50 flex items-center justify-center">
+                        <RefreshCw className="w-4 h-4 text-[#F59E0B] animate-spin" />
+                      </span>
+                    ) : photos[0].liveFrames && photos[0].liveFrames.length > 2 ? (
                       <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/75 text-[8px] font-bold text-[#F59E0B]">
                         LIVE
                       </span>
-                    )}
+                    ) : null}
                   </>
                 ) : (
                   <ImagePlus className="w-5 h-5 text-white/70" />
@@ -1270,24 +1551,43 @@ export function App() {
                 type="button"
                 onClick={handleShutterClick}
                 disabled={Boolean(captureStage)}
-                aria-label="Capture photo"
+                aria-label={mode === 'video' ? (isRecording ? 'Stop recording' : 'Start recording') : 'Capture photo'}
                 className="w-[74px] h-[74px] rounded-full p-1 border-[3px] border-white flex items-center justify-center cursor-pointer active:scale-95 transition-transform disabled:opacity-50"
               >
-                <span className="w-full h-full rounded-full bg-white hover:bg-slate-100 transition-colors flex items-center justify-center">
-                  {aiProGrade && (
-                    <Sparkles className="w-5 h-5 text-[#D97706] opacity-80" />
-                  )}
-                </span>
+                {mode === 'video' ? (
+                  <span
+                    className={`transition-all flex items-center justify-center bg-rose-500 hover:bg-rose-600 ${
+                      isRecording ? 'w-7 h-7 rounded-md' : 'w-full h-full rounded-full'
+                    }`}
+                  />
+                ) : (
+                  <span className="w-full h-full rounded-full bg-white hover:bg-slate-100 transition-colors flex items-center justify-center">
+                    {aiProGrade && (
+                      <Sparkles className="w-5 h-5 text-[#D97706] opacity-80" />
+                    )}
+                  </span>
+                )}
               </button>
 
-              <button
-                type="button"
-                onClick={handleFlipCamera}
-                aria-label={copy.flipCamera}
-                className="w-12 h-12 rounded-full bg-[#171B22] border border-white/15 flex items-center justify-center text-white hover:bg-[#222833] cursor-pointer transition-colors"
-              >
-                <SwitchCamera className="w-5 h-5" />
-              </button>
+              {isRecording ? (
+                <button
+                  type="button"
+                  onClick={handleTogglePauseVideo}
+                  aria-label={isPaused ? 'Resume recording' : 'Pause recording'}
+                  className="w-12 h-12 rounded-full bg-[#171B22] border border-white/15 flex items-center justify-center text-white hover:bg-[#222833] cursor-pointer transition-colors"
+                >
+                  {isPaused ? <Play className="w-5 h-5" /> : <Pause className="w-5 h-5" />}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleFlipCamera}
+                  aria-label={copy.flipCamera}
+                  className="w-12 h-12 rounded-full bg-[#171B22] border border-white/15 flex items-center justify-center text-white hover:bg-[#222833] cursor-pointer transition-colors"
+                >
+                  <SwitchCamera className="w-5 h-5" />
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -1391,6 +1691,15 @@ export function App() {
         onDeletePhoto={(id) =>
           setPhotos((prev) => prev.filter((p) => p.id !== id))
         }
+      />
+
+      <VideoReviewModal
+        clip={recordedClip}
+        lang={lang}
+        onClose={() => {
+          if (recordedClip?.url) URL.revokeObjectURL(recordedClip.url);
+          setRecordedClip(null);
+        }}
       />
 
       <GitHubApkModal

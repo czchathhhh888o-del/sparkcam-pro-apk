@@ -3,6 +3,9 @@ package com.spark3d.launcher;
 import android.Manifest;
 import android.app.WallpaperManager;
 import android.content.ComponentName;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -10,19 +13,29 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
+import android.util.Range;
+import android.view.View;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -36,17 +49,29 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        List<String> needed = new ArrayList<>();
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CAMERA);
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (!needed.isEmpty()) {
             ActivityCompat.requestPermissions(
                     this,
-                    new String[]{Manifest.permission.CAMERA},
+                    needed.toArray(new String[0]),
                     CAMERA_PERMISSION_REQUEST_CODE
             );
         }
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
             webView.setBackgroundColor(Color.parseColor("#050608"));
+            webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            WebSettings settings = webView.getSettings();
+            settings.setMediaPlaybackRequiresUserGesture(false);
+            settings.setDomStorageEnabled(true);
             webView.addJavascriptInterface(new SparkNativeBridge(), "SparkNative");
         }
     }
@@ -56,6 +81,110 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean isNativeAndroid() {
             return true;
+        }
+
+        @JavascriptInterface
+        public String getCamera2Info() {
+            JSONObject out = new JSONObject();
+            try {
+                CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                if (cm == null) {
+                    out.put("available", false);
+                    return out.toString();
+                }
+                String[] ids = cm.getCameraIdList();
+                int maxFps = 30;
+                float maxZoom = 1.0f;
+                int sensorW = 0;
+                int sensorH = 0;
+                String hwLevel = "LEGACY";
+
+                for (String id : ids) {
+                    CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                    Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                    if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
+                        Float mz = cc.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+                        if (mz != null && mz > maxZoom) maxZoom = mz;
+                        Rect arr = cc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                        if (arr != null) {
+                            sensorW = arr.width();
+                            sensorH = arr.height();
+                        }
+                        Range<Integer>[] fpsRanges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                        if (fpsRanges != null) {
+                            for (Range<Integer> r : fpsRanges) {
+                                if (r.getUpper() > maxFps) maxFps = r.getUpper();
+                            }
+                        }
+                        Integer lvl = cc.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL);
+                        if (lvl != null) {
+                            if (lvl == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3) hwLevel = "LEVEL_3";
+                            else if (lvl == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL) hwLevel = "FULL";
+                            else if (lvl == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED) hwLevel = "LIMITED";
+                        }
+                        break;
+                    }
+                }
+
+                out.put("available", true);
+                out.put("cameraCount", ids.length);
+                out.put("maxZoom", Math.round(maxZoom * 10f) / 10f);
+                out.put("maxFps", maxFps);
+                out.put("sensorWidth", sensorW);
+                out.put("sensorHeight", sensorH);
+                out.put("hardwareLevel", hwLevel);
+            } catch (Exception e) {
+                try {
+                    out.put("available", false);
+                } catch (Exception ignored) {
+                }
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public boolean saveMediaToGallery(String dataUrlOrBase64, String filename, String mimeType) {
+            try {
+                if (dataUrlOrBase64 == null || dataUrlOrBase64.isEmpty()) return false;
+                String base64 = dataUrlOrBase64.contains(",")
+                        ? dataUrlOrBase64.substring(dataUrlOrBase64.indexOf(",") + 1)
+                        : dataUrlOrBase64;
+                byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                boolean isVideo = mimeType != null && mimeType.startsWith("video/");
+
+                ContentResolver resolver = getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType != null ? mimeType : "image/jpeg");
+
+                Uri collection;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.put(
+                            MediaStore.MediaColumns.RELATIVE_PATH,
+                            isVideo
+                                    ? Environment.DIRECTORY_MOVIES + "/SparkCamPro"
+                                    : Environment.DIRECTORY_PICTURES + "/SparkCamPro"
+                    );
+                    collection = isVideo
+                            ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                            : MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                } else {
+                    collection = isVideo
+                            ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                            : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                }
+
+                Uri uri = resolver.insert(collection, values);
+                if (uri == null) return false;
+                try (OutputStream os = resolver.openOutputStream(uri)) {
+                    if (os == null) return false;
+                    os.write(bytes);
+                    os.flush();
+                }
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
         }
 
         @JavascriptInterface

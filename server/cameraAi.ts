@@ -59,25 +59,25 @@ export async function analyzeAndTunePhotoWithGemini(
   const mimeType = req.mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
 
   const systemInstruction =
-    'You are an Apple Photonic Engine & computational photography colorist. ' +
-    'Inspect the captured smartphone photograph and compute precise numeric post-processing ' +
-    'adjustments to achieve crisp, true-to-life, high-dynamic-range iPhone flagship photo quality ' +
-    'without over-saturating skin tones or blowing highlights. ' +
+    'You are a flagship smartphone computational photography colorist (Apple Photonic Engine style). ' +
+    'Inspect the photo carefully and return SUBTLE, TASTEFUL, TRUE-TO-LIFE adjustments. ' +
+    'Never over-brighten, never flatten highlights into grey, never shift neutral whites/blacks, ' +
+    'and never over-sharpen skin or sky. Most good photos only need small tweaks (±0.25 EV, sharpness 0.35-0.65). ' +
     'Keep noteEn under 12 words and noteUr in natural Urdu script under 14 words.';
 
   const promptText = `Analyze this photo taken at ${req.zoomFactor.toFixed(1)}x zoom in "${req.mode}" mode.
 Baseline parameters: ${JSON.stringify(req.currentParams)}.
-Return optimal refined values within these exact bounds:
-- exposureEv: -1.2 to 1.2
-- highlightRecovery: 0.1 to 0.98
-- shadowLift: 0.05 to 0.9
-- contrast: -0.2 to 0.38
-- clarity: 0.1 to 0.85
-- sharpness: 0.2 to 1.15 (increase slightly if zoomed or soft)
-- denoise: 0.1 to 0.9 (increase if low-light or high zoom)
-- warmth: -0.28 to 0.28 (correct any color cast while keeping natural skin warmth)
-- tint: -0.15 to 0.15
-- vibrance: -0.05 to 0.42
+Return optimal subtle values within these exact bounds:
+- exposureEv: -0.75 to 0.75
+- highlightRecovery: 0.1 to 0.72
+- shadowLift: 0.08 to 0.68
+- contrast: -0.1 to 0.28
+- clarity: 0.08 to 0.45
+- sharpness: 0.25 to 0.78 (keep moderate — avoid halos and noisy crunch!)
+- denoise: 0.12 to 0.78 (chroma noise cleanup only)
+- warmth: -0.16 to 0.16 (preserve true skin & natural lighting)
+- tint: -0.06 to 0.06
+- vibrance: 0.0 to 0.28
 - sceneLabelEn: short 2-3 word scene title
 - sceneLabelUr: short 2-3 word scene title in Urdu
 - noteEn: brief 1-line summary of what was improved
@@ -150,19 +150,19 @@ Return optimal refined values within these exact bounds:
   const parsed = JSON.parse(rawText) as AiCameraTuneResponse;
 
   return {
-    exposureEv: clamp(Number(parsed.exposureEv) || 0, -1.2, 1.2),
-    highlightRecovery: clamp(Number(parsed.highlightRecovery) || 0.5, 0.1, 0.98),
-    shadowLift: clamp(Number(parsed.shadowLift) || 0.3, 0.05, 0.9),
-    contrast: clamp(Number(parsed.contrast) || 0.12, -0.2, 0.38),
-    clarity: clamp(Number(parsed.clarity) || 0.38, 0.1, 0.88),
-    sharpness: clamp(Number(parsed.sharpness) || 0.56, 0.2, 1.35),
-    denoise: clamp(Number(parsed.denoise) || 0.28, 0.1, 0.92),
-    warmth: clamp(Number(parsed.warmth) || 0, -0.28, 0.28),
-    tint: clamp(Number(parsed.tint) || 0, -0.15, 0.15),
-    vibrance: clamp(Number(parsed.vibrance) || 0.16, -0.05, 0.42),
+    exposureEv: clamp(Number(parsed.exposureEv) || 0, -0.75, 0.75),
+    highlightRecovery: clamp(Number(parsed.highlightRecovery) || 0.35, 0.1, 0.75),
+    shadowLift: clamp(Number(parsed.shadowLift) || 0.25, 0.08, 0.72),
+    contrast: clamp(Number(parsed.contrast) || 0.1, -0.1, 0.28),
+    clarity: clamp(Number(parsed.clarity) || 0.22, 0.08, 0.45),
+    sharpness: clamp(Number(parsed.sharpness) || 0.45, 0.25, 0.78),
+    denoise: clamp(Number(parsed.denoise) || 0.28, 0.12, 0.78),
+    warmth: clamp(Number(parsed.warmth) || 0, -0.16, 0.16),
+    tint: clamp(Number(parsed.tint) || 0, -0.06, 0.06),
+    vibrance: clamp(Number(parsed.vibrance) || 0.14, 0, 0.28),
     sceneLabelEn: String(parsed.sceneLabelEn || 'Smart HDR').slice(0, 40),
     sceneLabelUr: String(parsed.sceneLabelUr || 'اسمارٹ ایچ ڈی آر').slice(0, 50),
-    noteEn: String(parsed.noteEn || 'Balanced exposure, dynamic range & crisp detail.').slice(0, 140),
-    noteUr: String(parsed.noteUr || 'روشنی، رنگ اور باریک تفصیل کو خودکار بہتر بنایا گیا۔').slice(0, 160),
+    noteEn: String(parsed.noteEn || 'Balanced natural exposure, color & fine detail.').slice(0, 140),
+    noteUr: String(parsed.noteUr || 'روشنی، رنگ اور باریک تفصیل کو قدرتی طور پر بہتر بنایا گیا۔').slice(0, 160),
   };
 }

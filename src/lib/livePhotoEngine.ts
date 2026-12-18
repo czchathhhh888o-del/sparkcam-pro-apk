@@ -1,43 +1,46 @@
 import { clamp } from './autoIntelligence';
 
 /**
- * Circular ring buffer + canvas video encoder for iPhone-style Live Photos.
- * Records lightweight motion frames continuously while Live Photo mode is ON,
- * then stitches pre-shutter + post-shutter frames with the enhanced still anchor.
+ * Lightweight zero-lag Live Photo ring buffer.
+ * Stores small pre-allocated canvas frames in RAM instead of calling synchronous
+ * JPEG `toDataURL()` on the main thread every frame (which kills mobile camera FPS).
  */
 export class LivePhotoRingBuffer {
-  private frames: string[] = [];
+  private frames: HTMLCanvasElement[] = [];
   private maxFrames: number;
-  private canvas: HTMLCanvasElement;
-  private ctx: CanvasRenderingContext2D | null;
+  private writeIdx = 0;
 
-  constructor(maxFrames = 14) {
+  constructor(maxFrames = 8) {
     this.maxFrames = maxFrames;
-    this.canvas = document.createElement('canvas');
-    this.canvas.width = 480;
-    this.canvas.height = 640;
-    this.ctx = this.canvas.getContext('2d');
   }
 
   public pushFrame(
     video: HTMLVideoElement,
     digitalZoom: number,
-    mirrorX = false,
-    filterCss = 'none'
+    mirrorX = false
   ): void {
-    if (!this.ctx || video.readyState < 2 || video.videoWidth === 0) return;
+    if (video.readyState < 2 || video.videoWidth === 0) return;
 
     const vW = video.videoWidth;
     const vH = video.videoHeight;
     const aspect = vW / vH;
-    const targetLong = 640;
+    const targetLong = 480;
     const outW = vW >= vH ? targetLong : Math.round(targetLong * aspect);
     const outH = vW >= vH ? Math.round(targetLong / aspect) : targetLong;
 
-    if (this.canvas.width !== outW || this.canvas.height !== outH) {
-      this.canvas.width = outW;
-      this.canvas.height = outH;
+    // Reuse pooled canvas object to avoid GC pauses
+    let slot = this.frames[this.writeIdx];
+    if (!slot) {
+      slot = document.createElement('canvas');
+      this.frames[this.writeIdx] = slot;
     }
+    if (slot.width !== outW || slot.height !== outH) {
+      slot.width = outW;
+      slot.height = outH;
+    }
+
+    const ctx = slot.getContext('2d');
+    if (!ctx) return;
 
     const z = Math.max(1, digitalZoom);
     const cropW = vW / z;
@@ -45,65 +48,60 @@ export class LivePhotoRingBuffer {
     const sx = clamp((vW - cropW) / 2, 0, vW - cropW);
     const sy = clamp((vH - cropH) / 2, 0, vH - cropH);
 
-    this.ctx.save();
-    this.ctx.filter = filterCss;
+    ctx.save();
     if (mirrorX) {
-      this.ctx.translate(outW, 0);
-      this.ctx.scale(-1, 1);
+      ctx.translate(outW, 0);
+      ctx.scale(-1, 1);
     }
-    this.ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, outW, outH);
-    this.ctx.restore();
+    ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, outW, outH);
+    ctx.restore();
 
-    const dataUrl = this.canvas.toDataURL('image/jpeg', 0.72);
-    this.frames.push(dataUrl);
-    if (this.frames.length > this.maxFrames) {
-      this.frames.shift();
-    }
+    this.writeIdx = (this.writeIdx + 1) % this.maxFrames;
   }
 
-  public getSnapshot(): string[] {
-    return [...this.frames];
+  /**
+   * Encodes buffered canvases to JPEG data URLs ONLY when shutter is actually pressed.
+   */
+  public encodeSnapshot(): string[] {
+    if (this.frames.length === 0) return [];
+    const ordered: HTMLCanvasElement[] = [];
+    const len = this.frames.length;
+    for (let i = 0; i < len; i++) {
+      const idx = (this.writeIdx + i) % len;
+      if (this.frames[idx]) ordered.push(this.frames[idx]);
+    }
+    return ordered.map((c) => c.toDataURL('image/jpeg', 0.72));
   }
 
   public clear(): void {
     this.frames = [];
+    this.writeIdx = 0;
   }
 }
 
 /**
- * Captures additional post-shutter Live Photo frames right after the still burst
- * so the Live Photo smoothly animates before AND after the moment of capture.
+ * Captures post-shutter motion frames without blocking live preview.
  */
 export async function capturePostShutterLiveFrames(
   video: HTMLVideoElement,
   digitalZoom: number,
   mirrorX: boolean,
-  filterCss: string,
-  count = 8,
-  intervalMs = 65
+  count = 5,
+  intervalMs = 80
 ): Promise<string[]> {
   const buf = new LivePhotoRingBuffer(count);
-  const out: string[] = [];
   for (let i = 0; i < count; i++) {
-    buf.pushFrame(video, digitalZoom, mirrorX, filterCss);
-    const snap = buf.getSnapshot();
-    if (snap.length > 0) {
-      out.push(snap[snap.length - 1]);
-    }
+    buf.pushFrame(video, digitalZoom, mirrorX);
     if (i < count - 1) {
       await new Promise((r) => setTimeout(r, intervalMs));
     }
   }
-  return out;
+  return buf.encodeSnapshot();
 }
 
-/**
- * Renders a Live Photo sequence of JPEG data URLs into a real downloadable WebM/MP4
- * video clip using HTMLCanvasElement.captureStream() + MediaRecorder.
- */
 export async function exportLivePhotoVideoBlob(
   frames: string[],
-  fps = 12
+  fps = 10
 ): Promise<{ blob: Blob; ext: string }> {
   if (frames.length === 0) {
     throw new Error('No Live Photo frames available.');
@@ -121,8 +119,8 @@ export async function exportLivePhotoVideoBlob(
     )
   );
 
-  const w = images[0].naturalWidth || 640;
-  const h = images[0].naturalHeight || 480;
+  const w = images[0].naturalWidth || 480;
+  const h = images[0].naturalHeight || 360;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -142,8 +140,8 @@ export async function exportLivePhotoVideoBlob(
   const recorder = new MediaRecorder(
     stream,
     chosenMime
-      ? { mimeType: chosenMime, videoBitsPerSecond: 3_000_000 }
-      : { videoBitsPerSecond: 3_000_000 }
+      ? { mimeType: chosenMime, videoBitsPerSecond: 2_500_000 }
+      : { videoBitsPerSecond: 2_500_000 }
   );
 
   const chunks: BlobPart[] = [];
@@ -153,22 +151,17 @@ export async function exportLivePhotoVideoBlob(
 
   const donePromise = new Promise<Blob>((resolve) => {
     recorder.onstop = () => {
-      resolve(
-        new Blob(chunks, { type: chosenMime || 'video/webm' })
-      );
+      resolve(new Blob(chunks, { type: chosenMime || 'video/webm' }));
     };
   });
 
   recorder.start();
-
-  // Play forward once with slight hold on center anchor frame
   const stepMs = Math.round(1000 / fps);
   for (let i = 0; i < images.length; i++) {
     ctx.drawImage(images[i], 0, 0, w, h);
     await new Promise((r) => setTimeout(r, stepMs));
   }
-  // Hold final enhanced frame briefly like iPhone Live Photo
-  await new Promise((r) => setTimeout(r, 280));
+  await new Promise((r) => setTimeout(r, 240));
   recorder.stop();
 
   const blob = await donePromise;

@@ -1,11 +1,13 @@
-export type CameraMode = 'photo' | 'portrait' | 'night' | 'macro' | 'pro';
+export type CameraMode = 'photo' | 'portrait' | 'night' | 'video' | 'macro' | 'pro';
 
 export type PhotographicStyleId =
   | 'standard'
   | 'rich-contrast'
   | 'vibrant'
   | 'warm'
-  | 'cool';
+  | 'cool'
+  | 'cinema'
+  | 'film-noir';
 
 export type SceneType =
   | 'balanced'

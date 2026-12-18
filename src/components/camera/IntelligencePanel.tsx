@@ -224,7 +224,7 @@ export function IntelligencePanel({
             <input
               type="range"
               min={0.15}
-              max={1.35}
+              max={1.0}
               step={0.05}
               value={activeParams.sharpness}
               onChange={(e) =>

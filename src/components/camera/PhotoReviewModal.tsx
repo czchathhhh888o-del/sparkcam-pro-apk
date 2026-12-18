@@ -14,7 +14,11 @@ import {
 } from 'lucide-react';
 import { PHOTOGRAPHIC_STYLES, SCENE_LABELS, getCopy } from '../../data/cameraCopy';
 import { exportLivePhotoVideoBlob } from '../../lib/livePhotoEngine';
-import { reprocessDataUrlWithParams } from '../../lib/photonicEngine';
+import { saveDataUrlToNativeGallery } from '../../lib/nativeBridge';
+import {
+  exportDataUrlAsFormat,
+  reprocessDataUrlWithParams,
+} from '../../lib/photonicEngine';
 import type {
   CapturedPhotoItem,
   PhotographicStyleId,
@@ -37,7 +41,7 @@ export function PhotoReviewModal({
   onUpdatePhoto,
   onDeletePhoto,
 }: PhotoReviewModalProps) {
-  const [splitPct, setSplitPct] = useState(68);
+  const [splitPct, setSplitPct] = useState(24);
   const [inspectZoom, setInspectZoom] = useState(false);
   const [showEditor, setShowEditor] = useState(false);
   const [draftParams, setDraftParams] = useState<PhotonicGradeParams | null>(null);
@@ -54,7 +58,7 @@ export function PhotoReviewModal({
   useEffect(() => {
     if (photo) {
       setDraftParams({ ...photo.gradeParams });
-      setSplitPct(68);
+      setSplitPct(24);
       setInspectZoom(false);
       setSavedNotice(false);
       setIsPlayingLive(false);
@@ -124,24 +128,62 @@ export function PhotoReviewModal({
       ...draftParams,
       exposureEv: Math.max(-1.5, Math.min(1.5, preset.toneBias)),
       warmth: preset.warmthBias,
-      vibrance: 0.16 + preset.vibranceBias,
+      vibrance: styleId === 'film-noir' ? -1.0 : 0.14 + preset.vibranceBias,
       contrast: 0.1 + preset.contrastBias,
     };
     setDraftParams(next);
     void handleReprocess(next, styleId);
   }
 
-  function handleDownloadStill() {
-    if (!photo) return;
-    try {
+  function triggerSaveFile(dataUrl: string, filename: string, mimeType: string) {
+    const savedNative = saveDataUrlToNativeGallery(dataUrl, filename, mimeType);
+    if (!savedNative) {
       const link = document.createElement('a');
-      link.href = photo.enhancedDataUrl;
-      link.download = `SparkCamPro_${photo.zoomFactor.toFixed(1)}x_${photo.id.slice(0, 6)}.jpg`;
+      link.href = dataUrl;
+      link.download = filename;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      setSavedNotice(true);
-      window.setTimeout(() => setSavedNotice(false), 2600);
+    }
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 2600);
+  }
+
+  function handleDownloadStill() {
+    if (!photo) return;
+    try {
+      triggerSaveFile(
+        photo.enhancedDataUrl,
+        `SparkCamPro_${photo.zoomFactor.toFixed(1)}x_${photo.id.slice(0, 6)}.jpg`,
+        'image/jpeg'
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleDownloadPng() {
+    if (!photo) return;
+    try {
+      const pngUrl = await exportDataUrlAsFormat(photo.enhancedDataUrl, 'png');
+      triggerSaveFile(
+        pngUrl,
+        `SparkCamPro_Lossless_${photo.id.slice(0, 6)}.png`,
+        'image/png'
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleDownloadRaw() {
+    if (!photo) return;
+    try {
+      triggerSaveFile(
+        photo.rawDataUrl,
+        `SparkCamPro_RAW_${photo.id.slice(0, 6)}.jpg`,
+        'image/jpeg'
+      );
     } catch {
       // ignore
     }
@@ -431,7 +473,7 @@ export function PhotoReviewModal({
                 <input
                   type="range"
                   min={0.1}
-                  max={1.35}
+                  max={1.0}
                   step={0.05}
                   value={draftParams.sharpness}
                   onChange={(e) =>
@@ -496,13 +538,13 @@ export function PhotoReviewModal({
             <span>Photonic Studio</span>
           </button>
 
-          <div className="flex flex-1 sm:flex-none items-center justify-end gap-2">
+          <div className="flex flex-1 sm:flex-none flex-wrap items-center justify-end gap-2">
             {hasLiveFrames && (
               <button
                 type="button"
                 disabled={exportingClip}
                 onClick={() => void handleDownloadLiveClip()}
-                className="min-h-[44px] px-4 rounded-xl bg-[#171E2B] hover:bg-[#20293A] text-white text-xs font-semibold border border-white/15 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                className="min-h-[42px] px-3 rounded-xl bg-[#171E2B] hover:bg-[#20293A] text-white text-xs font-semibold border border-white/15 inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Film className="w-4 h-4 text-[#F59E0B]" />
                 <span>{exportingClip ? 'Encoding...' : copy.saveLiveVideo}</span>
@@ -511,8 +553,24 @@ export function PhotoReviewModal({
 
             <button
               type="button"
+              onClick={handleDownloadRaw}
+              className="min-h-[42px] px-3 rounded-xl bg-[#141820] hover:bg-[#1C222D] text-[#CBD5E1] text-xs font-medium border border-white/10 inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <span>{copy.saveRawOriginal}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleDownloadPng()}
+              className="min-h-[42px] px-3 rounded-xl bg-[#141820] hover:bg-[#1C222D] text-[#CBD5E1] text-xs font-medium border border-white/10 inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <span>{copy.savePngLossless}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleDownloadStill}
-              className="flex-1 sm:flex-none min-h-[44px] px-5 rounded-xl bg-[#F59E0B] hover:bg-[#D97706] text-black text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              className="flex-1 sm:flex-none min-h-[42px] px-4 rounded-xl bg-[#F59E0B] hover:bg-[#D97706] text-black text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
               {savedNotice ? <Check className="w-4 h-4" /> : <Download className="w-4 h-4" />}
               <span>{savedNotice ? 'Saved!' : copy.savePhoto}</span>

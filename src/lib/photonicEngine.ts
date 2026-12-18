@@ -1,4 +1,6 @@
 import { clamp } from './autoIntelligence';
+import { processPhotonicBuffer, type FocusRegion } from './photonicCore';
+import { runPhotonicPipelineAsync } from './photonicWorkerClient';
 import type { PhotonicGradeParams } from '../types/camera';
 
 export interface CaptureSourceResult {
@@ -33,10 +35,6 @@ function computeCropRect(
   return { sx, sy, cropW, cropH };
 }
 
-/**
- * Multi-stage progressive upsampling (up to 3 passes for 10x-50x Super-Resolution).
- * Prevents jagged blocking when cropping deep into a 1080p/4K sensor stream.
- */
 function drawZoomedCrop(
   source: CanvasImageSource,
   srcW: number,
@@ -49,7 +47,7 @@ function drawZoomedCrop(
   const { sx, sy, cropW, cropH } = computeCropRect(srcW, srcH, digitalZoom);
   const scaleRatio = targetW / Math.max(1, cropW);
 
-  if (scaleRatio <= 2.1) {
+  if (scaleRatio <= 2.0) {
     const out = createCanvas(targetW, targetH);
     const ctx = out.getContext('2d');
     if (ctx) {
@@ -64,75 +62,63 @@ function drawZoomedCrop(
     return out;
   }
 
-  // Progressive 2- or 3-step interpolation
-  const steps = scaleRatio > 5.0 ? 3 : 2;
-  const factor = Math.pow(scaleRatio, 1 / steps);
-
-  let currW = Math.max(2, Math.round(cropW * factor));
-  let currH = Math.max(2, Math.round(cropH * factor));
-  let prev = createCanvas(currW, currH);
-  const pCtx = prev.getContext('2d');
-  if (pCtx) {
-    pCtx.imageSmoothingEnabled = true;
-    pCtx.imageSmoothingQuality = 'high';
+  // Progressive 2-pass high-quality interpolation eliminates blocky digital zoom edges
+  const midW = Math.round(cropW * Math.sqrt(scaleRatio));
+  const midH = Math.round(cropH * Math.sqrt(scaleRatio));
+  const mid = createCanvas(midW, midH);
+  const mCtx = mid.getContext('2d');
+  if (mCtx) {
+    mCtx.imageSmoothingEnabled = true;
+    mCtx.imageSmoothingQuality = 'high';
     if (mirrorX) {
-      pCtx.translate(currW, 0);
-      pCtx.scale(-1, 1);
+      mCtx.translate(midW, 0);
+      mCtx.scale(-1, 1);
     }
-    pCtx.drawImage(source, sx, sy, cropW, cropH, 0, 0, currW, currH);
+    mCtx.drawImage(source, sx, sy, cropW, cropH, 0, 0, midW, midH);
   }
 
-  for (let s = 1; s < steps; s++) {
-    const isLast = s === steps - 1;
-    const nextW = isLast ? targetW : Math.round(currW * factor);
-    const nextH = isLast ? targetH : Math.round(currH * factor);
-    const next = createCanvas(nextW, nextH);
-    const nCtx = next.getContext('2d');
-    if (nCtx) {
-      nCtx.imageSmoothingEnabled = true;
-      nCtx.imageSmoothingQuality = 'high';
-      nCtx.drawImage(prev, 0, 0, currW, currH, 0, 0, nextW, nextH);
-    }
-    prev = next;
-    currW = nextW;
-    currH = nextH;
+  const out = createCanvas(targetW, targetH);
+  const oCtx = out.getContext('2d');
+  if (oCtx) {
+    oCtx.imageSmoothingEnabled = true;
+    oCtx.imageSmoothingQuality = 'high';
+    oCtx.drawImage(mid, 0, 0, midW, midH, 0, 0, targetW, targetH);
   }
-
-  return prev;
+  return out;
 }
 
 /**
- * Estimates micro hand-shake offset (dx, dy in [-4..4]px) on a downsampled center patch
- * so burst frames align crisply at 5x-50x zoom.
+ * Computes optimal integer shift offset (dx, dy) between handheld burst frames
+ * using a fast central ROI luminance SAD search so multi-frame merge stays razor-sharp.
  */
-function estimateAlignmentOffset(
-  base: Uint8ClampedArray,
-  cand: Uint8ClampedArray,
+function findBestShift(
+  refData: Uint8ClampedArray,
+  candData: Uint8ClampedArray,
   w: number,
   h: number
 ): { dx: number; dy: number } {
-  const cx = Math.floor(w * 0.5);
-  const cy = Math.floor(h * 0.5);
-  const half = Math.min(48, Math.floor(Math.min(w, h) * 0.16));
-  const search = 3;
-
   let bestDx = 0;
   let bestDy = 0;
-  let bestSad = Number.POSITIVE_INFINITY;
+  let bestSad = Infinity;
 
-  for (let dy = -search; dy <= search; dy++) {
-    for (let dx = -search; dx <= search; dx++) {
+  const x0 = Math.floor(w * 0.3);
+  const x1 = Math.floor(w * 0.7);
+  const y0 = Math.floor(h * 0.3);
+  const y1 = Math.floor(h * 0.7);
+  const step = Math.max(4, Math.floor(Math.min(w, h) / 64));
+
+  for (let dy = -2; dy <= 2; dy += 2) {
+    for (let dx = -2; dx <= 2; dx += 2) {
       let sad = 0;
-      for (let y = cy - half; y < cy + half; y += 3) {
-        const yy = y + dy;
-        for (let x = cx - half; x < cx + half; x += 3) {
-          const xx = x + dx;
-          const bi = (y * w + x) * 4;
-          const ci = (yy * w + xx) * 4;
-          sad +=
-            Math.abs(base[bi] - cand[ci]) +
-            Math.abs(base[bi + 1] - cand[ci + 1]) +
-            Math.abs(base[bi + 2] - cand[ci + 2]);
+      for (let y = y0; y < y1; y += step) {
+        const refRow = y * w * 4;
+        const candRow = (y + dy) * w * 4;
+        for (let x = x0; x < x1; x += step) {
+          const ri = refRow + x * 4;
+          const ci = candRow + (x + dx) * 4;
+          const rl = (refData[ri] * 54 + refData[ri + 1] * 183 + refData[ri + 2] * 19) >> 8;
+          const cl = (candData[ci] * 54 + candData[ci + 1] * 183 + candData[ci + 2] * 19) >> 8;
+          sad += Math.abs(rl - cl);
         }
       }
       if (sad < bestSad) {
@@ -146,8 +132,10 @@ function estimateAlignmentOffset(
 }
 
 /**
- * Captures a high-resolution multi-frame burst from the live camera (plus ImageCapture
- * full-sensor still when supported) and merges aligned frames to crush noise and sharpen zoom.
+ * Maximum-quality capture pipeline:
+ * 1. Requests MAXIMUM hardware sensor resolution from ImageCapture.getPhotoCapabilities() -> takePhoto({ imageWidth, imageHeight })!
+ * 2. Preserves up to 3072px (~7-8MP crisp output) on hardware stills so 1x–12x zoom stays razor-sharp!
+ * 3. Falls back to shift-aligned multi-frame burst stacking if takePhoto() is unsupported.
  */
 export async function captureBurstAndMerge(options: {
   video: HTMLVideoElement;
@@ -160,31 +148,39 @@ export async function captureBurstAndMerge(options: {
   const vW = video.videoWidth || 1280;
   const vH = video.videoHeight || 720;
 
-  const aspect = vW / vH;
-  // Cap output cleanly around 1800px long edge for blazing-fast <180ms mobile DSP
-  const maxLongEdge = digitalZoom > 2.5 ? 1680 : 1920;
-  let outW: number;
-  let outH: number;
-  if (vW >= vH) {
-    outW = Math.min(maxLongEdge, Math.max(1280, vW));
-    outH = Math.round(outW / aspect);
-  } else {
-    outH = Math.min(maxLongEdge, Math.max(1280, vH));
-    outW = Math.round(outH * aspect);
-  }
-
-  // Try ImageCapture full-sensor still if available on Android Chrome
   let fullResBitmap: ImageBitmap | null = null;
   const win = window as unknown as {
     ImageCapture?: new (t: MediaStreamTrack) => {
-      takePhoto?: () => Promise<Blob>;
+      getPhotoCapabilities?: () => Promise<{
+        imageWidth?: { max?: number };
+        imageHeight?: { max?: number };
+      }>;
+      takePhoto?: (settings?: {
+        imageWidth?: number;
+        imageHeight?: number;
+      }) => Promise<Blob>;
     };
   };
+
   if (track && typeof win.ImageCapture === 'function') {
     try {
       const ic = new win.ImageCapture(track);
       if (typeof ic.takePhoto === 'function') {
-        const blob = await ic.takePhoto();
+        let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined;
+        if (typeof ic.getPhotoCapabilities === 'function') {
+          try {
+            const pCaps = await ic.getPhotoCapabilities();
+            if (pCaps.imageWidth?.max && pCaps.imageHeight?.max) {
+              photoSettings = {
+                imageWidth: Math.min(4608, pCaps.imageWidth.max),
+                imageHeight: Math.min(3456, pCaps.imageHeight.max),
+              };
+            }
+          } catch {
+            photoSettings = undefined;
+          }
+        }
+        const blob = await ic.takePhoto(photoSettings).catch(() => ic.takePhoto!());
         fullResBitmap = await createImageBitmap(blob);
       }
     } catch {
@@ -192,16 +188,20 @@ export async function captureBurstAndMerge(options: {
     }
   }
 
+  const STILL_LONG_EDGE = 3072;
+  const VIDEO_LONG_EDGE = 1920;
+
   if (fullResBitmap) {
     const bmpW = fullResBitmap.width;
     const bmpH = fullResBitmap.height;
-    const bmpAspect = bmpW / bmpH;
-    const capLong = digitalZoom > 2.5 ? 1800 : 2160;
-    if (bmpW >= bmpH) {
-      outW = Math.min(capLong, bmpW);
+    const bmpAspect = bmpW / Math.max(1, bmpH);
+    let outW = bmpW;
+    let outH = bmpH;
+    if (bmpW >= bmpH && bmpW > STILL_LONG_EDGE) {
+      outW = STILL_LONG_EDGE;
       outH = Math.round(outW / bmpAspect);
-    } else {
-      outH = Math.min(capLong, bmpH);
+    } else if (bmpH > bmpW && bmpH > STILL_LONG_EDGE) {
+      outH = STILL_LONG_EDGE;
       outW = Math.round(outH * bmpAspect);
     }
 
@@ -216,130 +216,100 @@ export async function captureBurstAndMerge(options: {
     );
     fullResBitmap.close();
 
-    // Grab 2 quick video frames when zoomed to stabilize shadows
-    if (burstCount > 1 && digitalZoom >= 2.0) {
-      const vFrame = drawZoomedCrop(video, vW, vH, digitalZoom, outW, outH, mirrorX);
-      const merged = mergeBurstFrames([rawCanvas, vFrame]);
-      return {
-        rawCanvas,
-        mergedCanvas: merged,
-        burstFramesUsed: 2,
-        width: outW,
-        height: outH,
-      };
-    }
-
-    const mergedCopy = createCanvas(outW, outH);
-    mergedCopy.getContext('2d')?.drawImage(rawCanvas, 0, 0);
     return {
       rawCanvas,
-      mergedCanvas: mergedCopy,
+      mergedCanvas: rawCanvas,
       burstFramesUsed: 1,
       width: outW,
       height: outH,
     };
   }
 
-  // Multi-frame video burst path
-  const frames: HTMLCanvasElement[] = [];
-  const clampedBurst = clamp(Math.round(burstCount), 1, 7);
-  for (let i = 0; i < clampedBurst; i++) {
-    frames.push(drawZoomedCrop(video, vW, vH, digitalZoom, outW, outH, mirrorX));
-    if (i < clampedBurst - 1) {
-      await new Promise((r) => setTimeout(r, 26));
-    }
+  // Fallback: shift-aligned multi-frame burst stacking for crisp low-noise video capture
+  const aspect = vW / Math.max(1, vH);
+  let outW: number;
+  let outH: number;
+  if (vW >= vH) {
+    outW = Math.min(VIDEO_LONG_EDGE, vW);
+    outH = Math.round(outW / aspect);
+  } else {
+    outH = Math.min(VIDEO_LONG_EDGE, vH);
+    outW = Math.round(outH * aspect);
   }
 
-  const rawCanvas = frames[0];
-  if (frames.length === 1) {
-    const copy = createCanvas(outW, outH);
-    copy.getContext('2d')?.drawImage(rawCanvas, 0, 0);
+  const frame1 = drawZoomedCrop(video, vW, vH, digitalZoom, outW, outH, mirrorX);
+  const count = Math.max(1, Math.min(3, burstCount));
+  if (count <= 1) {
     return {
-      rawCanvas,
-      mergedCanvas: copy,
+      rawCanvas: frame1,
+      mergedCanvas: frame1,
       burstFramesUsed: 1,
       width: outW,
       height: outH,
     };
   }
 
-  const mergedCanvas = mergeBurstFrames(frames);
+  let merged = frame1;
+  for (let f = 1; f < count; f++) {
+    await new Promise((r) => setTimeout(r, 18));
+    const nextFrame = drawZoomedCrop(video, vW, vH, digitalZoom, outW, outH, mirrorX);
+    merged = alignAndMergeFramesFast(merged, nextFrame, f);
+  }
+
   return {
-    rawCanvas,
-    mergedCanvas,
-    burstFramesUsed: frames.length,
+    rawCanvas: frame1,
+    mergedCanvas: merged,
+    burstFramesUsed: count,
     width: outW,
     height: outH,
   };
 }
 
-/**
- * Motion-aligned temporal frame averaging:
- * Aligns subtle hand tremor (dx, dy) and merges stationary detail to suppress grain
- * and boost dynamic range without ghosting moving objects.
- */
-function mergeBurstFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
-  const anchor = frames[0];
-  const w = anchor.width;
-  const h = anchor.height;
+function alignAndMergeFramesFast(
+  accum: HTMLCanvasElement,
+  next: HTMLCanvasElement,
+  accumIndex: number
+): HTMLCanvasElement {
+  const w = accum.width;
+  const h = accum.height;
   const out = createCanvas(w, h);
   const oCtx = out.getContext('2d');
-  const aCtx = anchor.getContext('2d', { willReadFrequently: true });
-  if (!oCtx || !aCtx) return anchor;
+  const aCtx = accum.getContext('2d', { willReadFrequently: true });
+  const bCtx = next.getContext('2d', { willReadFrequently: true });
+  if (!oCtx || !aCtx || !bCtx) return accum;
 
-  const baseImg = aCtx.getImageData(0, 0, w, h);
-  const base = baseImg.data;
-  const len = base.length;
-  const pixCount = w * h;
+  const imgA = aCtx.getImageData(0, 0, w, h);
+  const dA = imgA.data;
+  const dB = bCtx.getImageData(0, 0, w, h).data;
+  const { dx, dy } = findBestShift(dA, dB, w, h);
 
-  const acc = new Float32Array(len);
-  const weights = new Float32Array(pixCount);
+  const wA = accumIndex + 1;
+  const invSum = 1 / (wA + 1);
+  const stride = w * 4;
 
-  for (let p = 0, i = 0; i < len; i += 4, p++) {
-    acc[i] = base[i] * 1.45;
-    acc[i + 1] = base[i + 1] * 1.45;
-    acc[i + 2] = base[i + 2] * 1.45;
-    weights[p] = 1.45;
-  }
-
-  for (let f = 1; f < frames.length; f++) {
-    const c = frames[f].getContext('2d', { willReadFrequently: true });
-    if (!c) continue;
-    const buf = c.getImageData(0, 0, w, h).data;
-    const { dx, dy } = estimateAlignmentOffset(base, buf, w, h);
-
-    for (let y = 0; y < h; y++) {
-      const sy = clamp(y + dy, 0, h - 1);
-      for (let x = 0; x < w; x++) {
-        const sx = clamp(x + dx, 0, w - 1);
-        const p = y * w + x;
-        const i = p * 4;
-        const si = (sy * w + sx) * 4;
-
-        const diff =
-          Math.abs(buf[si] - base[i]) +
-          Math.abs(buf[si + 1] - base[i + 1]) +
-          Math.abs(buf[si + 2] - base[i + 2]);
-
-        if (diff < 66) {
-          const wFactor = 1 - diff / 82;
-          acc[i] += buf[si] * wFactor;
-          acc[i + 1] += buf[si + 1] * wFactor;
-          acc[i + 2] += buf[si + 2] * wFactor;
-          weights[p] += wFactor;
-        }
+  for (let y = 2; y < h - 2; y++) {
+    const rowA = y * stride;
+    const rowB = (y + dy) * stride;
+    for (let x = 2; x < w - 2; x++) {
+      const iA = rowA + x * 4;
+      const iB = rowB + (x + dx) * 4;
+      const rA = dA[iA];
+      const gA = dA[iA + 1];
+      const bA = dA[iA + 2];
+      const diff =
+        Math.abs(dB[iB] - rA) +
+        Math.abs(dB[iB + 1] - gA) +
+        Math.abs(dB[iB + 2] - bA);
+      // Ghost-free threshold: only fuse truly aligned static detail
+      if (diff < 24) {
+        dA[iA] = (rA * wA + dB[iB]) * invSum;
+        dA[iA + 1] = (gA * wA + dB[iB + 1]) * invSum;
+        dA[iA + 2] = (bA * wA + dB[iB + 2]) * invSum;
       }
     }
   }
 
-  for (let p = 0, i = 0; i < len; i += 4, p++) {
-    const inv = 1 / weights[p];
-    base[i] = clamp(Math.round(acc[i] * inv), 0, 255);
-    base[i + 1] = clamp(Math.round(acc[i + 1] * inv), 0, 255);
-    base[i + 2] = clamp(Math.round(acc[i + 2] * inv), 0, 255);
-  }
-
-  oCtx.putImageData(baseImg, 0, 0);
+  oCtx.putImageData(imgA, 0, 0);
   return out;
 }
 
@@ -356,7 +326,7 @@ export async function prepareCanvasFromDataUrl(
   });
 
   const aspect = img.naturalWidth / Math.max(1, img.naturalHeight);
-  const maxLong = 1920;
+  const maxLong = 2560;
   let outW = img.naturalWidth;
   let outH = img.naturalHeight;
   if (outW >= outH && outW > maxLong) {
@@ -376,59 +346,106 @@ export async function prepareCanvasFromDataUrl(
     outH,
     false
   );
-  const mergedCanvas = createCanvas(outW, outH);
-  mergedCanvas.getContext('2d')?.drawImage(rawCanvas, 0, 0);
-
   return {
     rawCanvas,
-    mergedCanvas,
+    mergedCanvas: rawCanvas,
     burstFramesUsed: 1,
     width: outW,
     height: outH,
   };
 }
 
-/**
- * Builds a fast 256-entry Smart HDR LUT combining Exposure EV, Shadow Lift,
- * Highlight Recovery, and Filmic Contrast (eliminates per-pixel Math.pow overhead).
- */
-function buildToneGainLut(params: PhotonicGradeParams): Float32Array {
-  const lut = new Float32Array(256);
-  const evGain = Math.pow(2, params.exposureEv * 0.56);
-  const contrastFactor = 1 + params.contrast * 0.85;
-
-  for (let v = 0; v < 256; v++) {
-    let val = v * evGain;
-    const luma = val / 255;
-
-    if (luma < 0.36 && params.shadowLift > 0.01) {
-      const shadowWeight = Math.pow(1 - luma / 0.36, 1.55);
-      val *= 1 + shadowWeight * params.shadowLift * 0.72;
-    }
-
-    if (luma > 0.68 && params.highlightRecovery > 0.01) {
-      const highWeight = Math.min(1, (luma - 0.68) / 0.32);
-      val *= 1 - highWeight * params.highlightRecovery * 0.25;
-    }
-
-    // Filmic S-curve contrast around mid-gray
-    val = (val - 122) * contrastFactor + 122;
-    lut[v] = val;
+function buildBokehMaskData(
+  sourceCanvas: HTMLCanvasElement,
+  params: PhotonicGradeParams
+): Uint8ClampedArray | null {
+  if (params.portraitBlur <= 0.06) return null;
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const lw = Math.max(48, Math.round(w / 5));
+  const lh = Math.max(48, Math.round(h / 5));
+  const bokehRadius = clamp(
+    Math.round((8.0 - params.portraitFStop) * 0.78 * params.portraitBlur),
+    2,
+    6
+  );
+  const bSmall = createCanvas(lw, lh);
+  const bSmallCtx = bSmall.getContext('2d');
+  if (bSmallCtx) {
+    bSmallCtx.filter = `blur(${bokehRadius}px)`;
+    bSmallCtx.drawImage(sourceCanvas, 0, 0, lw, lh);
   }
-  return lut;
+  const bFull = createCanvas(w, h);
+  const bFullCtx = bFull.getContext('2d', { willReadFrequently: true });
+  if (!bFullCtx) return null;
+  bFullCtx.imageSmoothingEnabled = true;
+  bFullCtx.drawImage(bSmall, 0, 0, w, h);
+  return bFullCtx.getImageData(0, 0, w, h).data;
 }
 
 /**
- * High-speed iPhone-grade Computational Photography DSP Pipeline:
- * 1. Direct in-memory 3x3 Gaussian pass for edge-preserving denoise & unsharp mask
- * 2. Downsampled 1/3-scale clarity & Portrait optical bokeh map (10x faster on Android)
- * 3. Precomputed 256-entry Smart HDR Tone LUT
- * 4. Photonic White Balance & Skin-Tone-Protected Vibrance
+ * Generates a smooth broad illumination map (~25px real radius) on 1/5-res canvas
+ * for true Apple Smart HDR adaptive local tone mapping & Deep Fusion clarity!
  */
+function buildClarityBaseData(sourceCanvas: HTMLCanvasElement): Uint8ClampedArray | null {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const lw = Math.max(48, Math.round(w / 5));
+  const lh = Math.max(48, Math.round(h / 5));
+  const cSmall = createCanvas(lw, lh);
+  const cSmallCtx = cSmall.getContext('2d');
+  if (cSmallCtx) {
+    cSmallCtx.filter = 'blur(5px)';
+    cSmallCtx.drawImage(sourceCanvas, 0, 0, lw, lh);
+  }
+  const cFull = createCanvas(w, h);
+  const cFullCtx = cFull.getContext('2d', { willReadFrequently: true });
+  if (!cFullCtx) return null;
+  cFullCtx.imageSmoothingEnabled = true;
+  cFullCtx.drawImage(cSmall, 0, 0, w, h);
+  return cFullCtx.getImageData(0, 0, w, h).data;
+}
+
+export async function applyPhotonicPipelineAsync(
+  sourceCanvas: HTMLCanvasElement,
+  params: PhotonicGradeParams,
+  focusPoint: FocusRegion = { x: 0.5, y: 0.42 },
+  isNightMode = false
+): Promise<HTMLCanvasElement> {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!srcCtx) return sourceCanvas;
+
+  const bokehData = buildBokehMaskData(sourceCanvas, params);
+  const clarityData = buildClarityBaseData(sourceCanvas);
+  const srcData = srcCtx.getImageData(0, 0, w, h).data;
+
+  const resultBytes = await runPhotonicPipelineAsync({
+    srcData,
+    bokehData,
+    clarityData,
+    width: w,
+    height: h,
+    params,
+    focusPoint,
+    isNightMode,
+  });
+
+  const out = createCanvas(w, h);
+  const outCtx = out.getContext('2d');
+  if (!outCtx) return sourceCanvas;
+  const outImg = outCtx.createImageData(w, h);
+  outImg.data.set(resultBytes);
+  outCtx.putImageData(outImg, 0, 0);
+  return out;
+}
+
 export function applyPhotonicPipeline(
   sourceCanvas: HTMLCanvasElement,
   params: PhotonicGradeParams,
-  focusPoint = { x: 0.5, y: 0.45 }
+  focusPoint: FocusRegion = { x: 0.5, y: 0.42 },
+  isNightMode = false
 ): HTMLCanvasElement {
   const w = sourceCanvas.width;
   const h = sourceCanvas.height;
@@ -437,204 +454,60 @@ export function applyPhotonicPipeline(
   const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
   if (!outCtx || !srcCtx) return sourceCanvas;
 
-  // Low-frequency Clarity & Bokeh maps rendered at 1/3 resolution for ultra-fast mobile execution
-  const lw = Math.max(32, Math.round(w / 3));
-  const lh = Math.max(32, Math.round(h / 3));
-
-  const claritySmall = createCanvas(lw, lh);
-  const claritySmallCtx = claritySmall.getContext('2d');
-  if (claritySmallCtx) {
-    claritySmallCtx.filter = 'blur(2px)';
-    claritySmallCtx.drawImage(sourceCanvas, 0, 0, lw, lh);
-  }
-  const clarityFull = createCanvas(w, h);
-  const clarityFullCtx = clarityFull.getContext('2d', { willReadFrequently: true });
-  if (clarityFullCtx) {
-    clarityFullCtx.imageSmoothingEnabled = true;
-    clarityFullCtx.imageSmoothingQuality = 'high';
-    clarityFullCtx.drawImage(claritySmall, 0, 0, w, h);
-  }
-
-  let bokehBlurData: Uint8ClampedArray | null = null;
-  if (params.portraitBlur > 0.05) {
-    const bokehRadius = clamp(
-      Math.round((8.5 - params.portraitFStop) * 0.9 * params.portraitBlur),
-      1,
-      7
-    );
-    const bSmall = createCanvas(lw, lh);
-    const bSmallCtx = bSmall.getContext('2d');
-    if (bSmallCtx) {
-      bSmallCtx.filter = `blur(${bokehRadius}px)`;
-      bSmallCtx.drawImage(sourceCanvas, 0, 0, lw, lh);
-    }
-    const bFull = createCanvas(w, h);
-    const bFullCtx = bFull.getContext('2d', { willReadFrequently: true });
-    if (bFullCtx) {
-      bFullCtx.imageSmoothingEnabled = true;
-      bFullCtx.imageSmoothingQuality = 'high';
-      bFullCtx.drawImage(bSmall, 0, 0, w, h);
-      bokehBlurData = bFullCtx.getImageData(0, 0, w, h).data;
-    }
-  }
-
+  const bokehData = buildBokehMaskData(sourceCanvas, params);
+  const clarityData = buildClarityBaseData(sourceCanvas);
   const srcData = srcCtx.getImageData(0, 0, w, h).data;
-  const clarityData = clarityFullCtx
-    ? clarityFullCtx.getImageData(0, 0, w, h).data
-    : srcData;
+  const resultBytes = processPhotonicBuffer({
+    srcData,
+    bokehData,
+    clarityData,
+    width: w,
+    height: h,
+    params,
+    focusPoint,
+    isNightMode,
+  });
 
   const outImg = outCtx.createImageData(w, h);
-  const dst = outImg.data;
-
-  const toneLut = buildToneGainLut(params);
-  const warmShift = params.warmth * 26;
-  const tintShift = params.tint * 18;
-  const sharpAmt = params.sharpness * 1.15;
-  const clarityAmt = params.clarity * 0.42;
-  const denoiseStrength = clamp(params.denoise, 0, 1);
-
-  const fx = focusPoint.x * w;
-  const fy = focusPoint.y * h;
-  const maxFocusRadius = Math.hypot(w, h) * 0.38;
-
-  const stride = w * 4;
-
-  for (let y = 0; y < h; y++) {
-    const yUp = y > 0 ? y - 1 : 0;
-    const yDn = y < h - 1 ? y + 1 : h - 1;
-    const row = y * stride;
-    const rowUp = yUp * stride;
-    const rowDn = yDn * stride;
-
-    for (let x = 0; x < w; x++) {
-      const i = row + x * 4;
-      const xL = x > 0 ? (x - 1) * 4 : 0;
-      const xR = x < w - 1 ? (x + 1) * 4 : (w - 1) * 4;
-
-      let r = srcData[i];
-      let g = srcData[i + 1];
-      let b = srcData[i + 2];
-
-      // Fast in-memory 3x3 Gaussian [1 2 1; 2 4 2; 1 2 1] / 16
-      const fr =
-        (srcData[rowUp + xL] +
-          2 * srcData[rowUp + x * 4] +
-          srcData[rowUp + xR] +
-          2 * srcData[row + xL] +
-          4 * r +
-          2 * srcData[row + xR] +
-          srcData[rowDn + xL] +
-          2 * srcData[rowDn + x * 4] +
-          srcData[rowDn + xR]) *
-        0.0625;
-
-      const fg =
-        (srcData[rowUp + xL + 1] +
-          2 * srcData[rowUp + x * 4 + 1] +
-          srcData[rowUp + xR + 1] +
-          2 * srcData[row + xL + 1] +
-          4 * g +
-          2 * srcData[row + xR + 1] +
-          srcData[rowDn + xL + 1] +
-          2 * srcData[rowDn + x * 4 + 1] +
-          srcData[rowDn + xR + 1]) *
-        0.0625;
-
-      const fb =
-        (srcData[rowUp + xL + 2] +
-          2 * srcData[rowUp + x * 4 + 2] +
-          srcData[rowUp + xR + 2] +
-          2 * srcData[row + xL + 2] +
-          4 * b +
-          2 * srcData[row + xR + 2] +
-          srcData[rowDn + xL + 2] +
-          2 * srcData[rowDn + x * 4 + 2] +
-          srcData[rowDn + xR + 2]) *
-        0.0625;
-
-      // 1. Edge-preserving denoise on low-gradient patches
-      const edgeDiff = Math.abs(r - fr) + Math.abs(g - fg) + Math.abs(b - fb);
-      if (denoiseStrength > 0.08 && edgeDiff < 24) {
-        const blend = denoiseStrength * (1 - edgeDiff / 24) * 0.65;
-        r = r * (1 - blend) + fr * blend;
-        g = g * (1 - blend) + fg * blend;
-        b = b * (1 - blend) + fb * blend;
-      }
-
-      // 2. Portrait optical depth blending
-      if (bokehBlurData && params.portraitBlur > 0.05) {
-        const dist = Math.hypot(x - fx, (y - fy) * 0.82);
-        const radialMask = clamp((dist - maxFocusRadius * 0.48) / (maxFocusRadius * 0.85), 0, 1);
-        const edgeProtection = clamp(edgeDiff / 45, 0, 0.55);
-        const blurMix = clamp(radialMask * (1 - edgeProtection) * params.portraitBlur, 0, 0.94);
-        if (blurMix > 0.02) {
-          r = r * (1 - blurMix) + bokehBlurData[i] * blurMix;
-          g = g * (1 - blurMix) + bokehBlurData[i + 1] * blurMix;
-          b = b * (1 - blurMix) + bokehBlurData[i + 2] * blurMix;
-        }
-      }
-
-      // 3. Halo-clamped unsharp mask + Deep Fusion clarity
-      r += clamp((r - fr) * sharpAmt, -40, 40);
-      g += clamp((g - fg) * sharpAmt, -40, 40);
-      b += clamp((b - fb) * sharpAmt, -40, 40);
-
-      if (clarityAmt > 0.02) {
-        r += clamp((r - clarityData[i]) * clarityAmt, -28, 28);
-        g += clamp((g - clarityData[i + 1]) * clarityAmt, -28, 28);
-        b += clamp((b - clarityData[i + 2]) * clarityAmt, -28, 28);
-      }
-
-      // 4. Smart HDR 5 LUT Tone Mapping
-      const ir = clamp(Math.round(r), 0, 255);
-      const ig = clamp(Math.round(g), 0, 255);
-      const ib = clamp(Math.round(b), 0, 255);
-      r = toneLut[ir];
-      g = toneLut[ig];
-      b = toneLut[ib];
-
-      // 5. Photonic White Balance (Warmth & Tint)
-      r += warmShift - tintShift * 0.4;
-      g += tintShift;
-      b -= warmShift + tintShift * 0.4;
-
-      // 6. Skin-Tone-Protected Vibrance
-      if (Math.abs(params.vibrance) > 0.01) {
-        const nr = clamp(r, 0, 255);
-        const ng = clamp(g, 0, 255);
-        const nb = clamp(b, 0, 255);
-        const maxC = Math.max(nr, ng, nb);
-        const minC = Math.min(nr, ng, nb);
-        const sat = (maxC - minC) / 255;
-        const avg = (nr + ng + nb) / 3;
-
-        const isSkinHue = nr > ng && ng > nb && nr - nb > 18 && nr > 85;
-        const vibScale = params.vibrance * (1 - sat * 0.7) * (isSkinHue ? 0.35 : 1.0);
-        r += (r - avg) * vibScale;
-        g += (g - avg) * vibScale;
-        b += (b - avg) * vibScale;
-      }
-
-      dst[i] = clamp(Math.round(r), 0, 255);
-      dst[i + 1] = clamp(Math.round(g), 0, 255);
-      dst[i + 2] = clamp(Math.round(b), 0, 255);
-      dst[i + 3] = 255;
-    }
-  }
-
+  outImg.data.set(resultBytes);
   outCtx.putImageData(outImg, 0, 0);
   return out;
 }
 
-export function canvasToDataUrl(canvas: HTMLCanvasElement, quality = 0.94): string {
+export function canvasToDataUrl(canvas: HTMLCanvasElement, quality = 0.98): string {
   return canvas.toDataURL('image/jpeg', quality);
+}
+
+export async function exportDataUrlAsFormat(
+  dataUrl: string,
+  format: 'jpg' | 'png'
+): Promise<string> {
+  if (format === 'jpg') return dataUrl;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error('Could not decode image for PNG export'));
+    img.src = dataUrl;
+  });
+  const canvas = createCanvas(img.naturalWidth, img.naturalHeight);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return dataUrl;
+  ctx.drawImage(img, 0, 0);
+  return canvas.toDataURL('image/png');
 }
 
 export async function reprocessDataUrlWithParams(
   rawDataUrl: string,
-  params: PhotonicGradeParams
+  params: PhotonicGradeParams,
+  isNightMode = false
 ): Promise<string> {
   const { rawCanvas } = await prepareCanvasFromDataUrl(rawDataUrl, 1);
-  const enhanced = applyPhotonicPipeline(rawCanvas, params);
-  return canvasToDataUrl(enhanced, 0.95);
+  const enhanced = await applyPhotonicPipelineAsync(
+    rawCanvas,
+    params,
+    { x: 0.5, y: 0.42 },
+    isNightMode
+  );
+  return canvasToDataUrl(enhanced, 0.98);
 }

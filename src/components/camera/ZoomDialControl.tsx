@@ -30,7 +30,7 @@ export function ZoomDialControl({
             type="range"
             aria-label="Precision zoom slider"
             min={0.6}
-            max={50}
+            max={12}
             step={0.1}
             value={zoom}
             onChange={(e) => onChangeZoom(parseFloat(e.target.value))}
