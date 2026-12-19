@@ -37,11 +37,15 @@ import {
   type DetectedFaceBox,
 } from './lib/faceTracker';
 import {
+  computeLocalAiProProfile,
+} from './lib/localAiGrader';
+import {
   LivePhotoRingBuffer,
   capturePostShutterLiveFrames,
 } from './lib/livePhotoEngine';
 import {
   getNativeCamera2Info,
+  isNativeAndroidApp,
   type NativeCamera2Info,
 } from './lib/nativeBridge';
 import {
@@ -712,89 +716,108 @@ export function App() {
         let aiNoteUr: string | undefined;
 
         if (aiProGrade) {
-          try {
-            const previewW = Math.min(640, mergedCanvas.width);
-            const previewH = Math.round(
-              (previewW / mergedCanvas.width) * mergedCanvas.height
-            );
-            const previewCanvas = document.createElement('canvas');
-            previewCanvas.width = previewW;
-            previewCanvas.height = previewH;
-            previewCanvas
-              .getContext('2d')
-              ?.drawImage(mergedCanvas, 0, 0, previewW, previewH);
-            const previewDataUrl = previewCanvas.toDataURL('image/jpeg', 0.78);
+          // 1. Always compute an instant, zero-latency On-Device AI Pro grade from the real pixels
+          const localAi = computeLocalAiProProfile(
+            mergedCanvas,
+            activeParams,
+            mode,
+            styleId,
+            zoom
+          );
+          usedParams = localAi.params;
+          aiUsed = true;
+          aiNoteEn = localAi.noteEn;
+          aiNoteUr = localAi.noteUr;
+          let toastLabel = lang === 'ur' ? localAi.sceneLabelUr : localAi.sceneLabelEn;
 
-            const res = await fetch('/api/camera/ai-enhance', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              signal: AbortSignal.timeout(12000),
-              body: JSON.stringify({
-                imageBase64: previewDataUrl,
-                mimeType: 'image/jpeg',
-                mode,
-                zoomFactor: zoom,
-                currentParams: activeParams,
-              }),
-            });
+          // 2. Upgrade with server Gemini Vision when online and a real API endpoint is reachable
+          const configuredBase = (
+            import.meta.env.VITE_AI_API_BASE_URL as string | undefined
+          )?.trim().replace(/\/+$/, '');
+          const isLocalApkOrigin =
+            isNativeAndroidApp() ||
+            window.location.protocol === 'capacitor:' ||
+            window.location.protocol === 'file:';
+          const canReachServerApi =
+            (configuredBase || !isLocalApkOrigin) &&
+            (typeof navigator === 'undefined' || navigator.onLine !== false);
 
-            if (res.ok) {
-              const aiProfile = (await res.json()) as {
-                exposureEv: number;
-                highlightRecovery: number;
-                shadowLift: number;
-                contrast: number;
-                clarity: number;
-                sharpness: number;
-                denoise: number;
-                warmth: number;
-                tint: number;
-                vibrance: number;
-                sceneLabelEn?: string;
-                sceneLabelUr?: string;
-                noteEn: string;
-                noteUr: string;
-              };
-              usedParams = {
-                ...activeParams,
-                exposureEv: clamp(aiProfile.exposureEv, -0.9, 0.9),
-                highlightRecovery: clamp(aiProfile.highlightRecovery, 0.1, 0.65),
-                shadowLift: clamp(aiProfile.shadowLift, 0.05, 0.65),
-                contrast: clamp(aiProfile.contrast, 0, 0.42),
-                clarity: clamp(aiProfile.clarity, 0.12, 0.68),
-                sharpness: clamp(aiProfile.sharpness, 0.3, 0.85),
-                denoise: clamp(aiProfile.denoise, 0.1, 0.72),
-                warmth: clamp(aiProfile.warmth, -0.22, 0.22),
-                tint: clamp(aiProfile.tint, -0.08, 0.08),
-                vibrance:
-                  styleId === 'film-noir'
-                    ? -1.0
-                    : clamp(aiProfile.vibrance, 0, 0.48),
-              };
-              aiUsed = true;
-              aiNoteEn = aiProfile.noteEn;
-              aiNoteUr = aiProfile.noteUr;
-              showToast(
-                `AI Pro: ${lang === 'ur' ? aiProfile.sceneLabelUr || aiProfile.noteUr : aiProfile.sceneLabelEn || aiProfile.noteEn}`,
-                2800
+          if (canReachServerApi) {
+            try {
+              const previewW = Math.min(640, mergedCanvas.width);
+              const previewH = Math.round(
+                (previewW / mergedCanvas.width) * mergedCanvas.height
               );
-            } else {
-              let errText = `HTTP ${res.status}`;
-              try {
-                const errJson = (await res.json()) as { error?: string };
-                if (errJson.error) errText = errJson.error;
-              } catch {
-                // ignore parse failure
+              const previewCanvas = document.createElement('canvas');
+              previewCanvas.width = previewW;
+              previewCanvas.height = previewH;
+              previewCanvas
+                .getContext('2d')
+                ?.drawImage(mergedCanvas, 0, 0, previewW, previewH);
+              const previewDataUrl = previewCanvas.toDataURL('image/jpeg', 0.78);
+
+              const endpoint = configuredBase
+                ? `${configuredBase}/api/camera/ai-enhance`
+                : '/api/camera/ai-enhance';
+              const res = await fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(5000),
+                body: JSON.stringify({
+                  imageBase64: previewDataUrl,
+                  mimeType: 'image/jpeg',
+                  mode,
+                  zoomFactor: zoom,
+                  currentParams: localAi.params,
+                }),
+              });
+
+              if (res.ok) {
+                const aiProfile = (await res.json()) as {
+                  exposureEv: number;
+                  highlightRecovery: number;
+                  shadowLift: number;
+                  contrast: number;
+                  clarity: number;
+                  sharpness: number;
+                  denoise: number;
+                  warmth: number;
+                  tint: number;
+                  vibrance: number;
+                  sceneLabelEn?: string;
+                  sceneLabelUr?: string;
+                  noteEn: string;
+                  noteUr: string;
+                };
+                usedParams = {
+                  ...localAi.params,
+                  exposureEv: clamp(aiProfile.exposureEv, -0.9, 0.9),
+                  highlightRecovery: clamp(aiProfile.highlightRecovery, 0.1, 0.65),
+                  shadowLift: clamp(aiProfile.shadowLift, 0.05, 0.65),
+                  contrast: clamp(aiProfile.contrast, 0, 0.42),
+                  clarity: clamp(aiProfile.clarity, 0.12, 0.68),
+                  sharpness: clamp(aiProfile.sharpness, 0.3, 0.85),
+                  denoise: clamp(aiProfile.denoise, 0.1, 0.72),
+                  warmth: clamp(aiProfile.warmth, -0.22, 0.22),
+                  tint: clamp(aiProfile.tint, -0.08, 0.08),
+                  vibrance:
+                    styleId === 'film-noir'
+                      ? -1.0
+                      : clamp(aiProfile.vibrance, 0, 0.48),
+                };
+                aiNoteEn = aiProfile.noteEn;
+                aiNoteUr = aiProfile.noteUr;
+                toastLabel =
+                  lang === 'ur'
+                    ? aiProfile.sceneLabelUr || aiProfile.noteUr
+                    : aiProfile.sceneLabelEn || aiProfile.noteEn;
               }
-              showToast(`AI Pro fallback: ${errText}`, 3400);
+            } catch {
+              // Seamlessly keep the On-Device AI Pro grade — never interrupt user with offline errors
             }
-          } catch (aiErr) {
-            const reason =
-              aiErr instanceof Error && aiErr.name === 'TimeoutError'
-                ? 'Request timed out'
-                : 'Offline / server unavailable';
-            showToast(`AI Pro fallback: ${reason}`, 3200);
           }
+
+          showToast(`AI Pro · ${toastLabel}`, 2200);
         }
 
         // Run heavy pixel DSP inside background Web Worker (0ms main-thread block!)
@@ -1572,7 +1595,7 @@ export function App() {
               onChangeZoom={setZoom}
             />
 
-            <div className="flex items-center justify-center gap-4 sm:gap-5 overflow-x-auto py-0.5">
+            <div className="w-full max-w-md mx-auto flex items-center justify-between gap-2 px-1 py-0.5 overflow-x-auto">
               {CAMERA_MODES.map((m) => {
                 const active = mode === m.id;
                 return (
@@ -1580,8 +1603,8 @@ export function App() {
                     key={m.id}
                     type="button"
                     onClick={() => setMode(m.id)}
-                    className={`min-h-[34px] text-xs font-semibold tracking-wide cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-                      active ? 'text-[#F59E0B]' : 'text-white/60 hover:text-white'
+                    className={`min-h-[34px] text-[11px] sm:text-xs font-semibold tracking-wide cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                      active ? 'text-[#F59E0B]' : 'text-white/65 hover:text-white'
                     }`}
                   >
                     {lang === 'ur' ? m.labelUr : m.labelEn}
@@ -1784,7 +1807,7 @@ export function App() {
       />
 
       {statusNotice && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#11151C] border border-white/15 text-xs text-white shadow-xl max-w-[90vw] text-center">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-1.5 rounded-full bg-[#11151C]/92 backdrop-blur-md border border-white/15 text-[11px] font-medium text-[#F59E0B] shadow-xl max-w-[90vw] text-center pointer-events-none">
           {statusNotice}
         </div>
       )}

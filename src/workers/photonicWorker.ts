@@ -8,6 +8,8 @@ interface WorkerRequest {
   clarityBuffer: ArrayBuffer | null;
   width: number;
   height: number;
+  auxWidth?: number;
+  auxHeight?: number;
   params: PhotonicGradeParams;
   focusPoint: FocusRegion;
   isNightMode: boolean;
@@ -21,6 +23,8 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
     clarityBuffer,
     width,
     height,
+    auxWidth,
+    auxHeight,
     params,
     focusPoint,
     isNightMode,
@@ -32,6 +36,8 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       clarityData: clarityBuffer ? new Uint8ClampedArray(clarityBuffer) : null,
       width,
       height,
+      auxWidth,
+      auxHeight,
       params,
       focusPoint,
       isNightMode,

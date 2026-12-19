@@ -180,18 +180,31 @@ export async function captureBurstAndMerge(options: {
             photoSettings = undefined;
           }
         }
-        const blob = await ic.takePhoto(photoSettings).catch(() => ic.takePhoto!());
-        fullResBitmap = await createImageBitmap(blob, {
+        const takeWithTimeout = (settings?: { imageWidth?: number; imageHeight?: number }) =>
+          Promise.race([
+            ic.takePhoto!(settings),
+            new Promise<Blob>((_, reject) =>
+              window.setTimeout(() => reject(new Error('takePhoto timeout')), 2500)
+            ),
+          ]);
+        const blob = await takeWithTimeout(photoSettings).catch(() => takeWithTimeout());
+        const bmp = await createImageBitmap(blob, {
           imageOrientation: 'from-image',
         }).catch(() => createImageBitmap(blob));
+        if (bmp.width >= 320 && bmp.height >= 240) {
+          fullResBitmap = bmp;
+        } else {
+          bmp.close();
+          fullResBitmap = null;
+        }
       }
     } catch {
       fullResBitmap = null;
     }
   }
 
-  // Crop zoom from FULL native sensor bitmap, then output crisp fast 2048px (avoids 200MB RAM mobile stalls!)
-  const STILL_LONG_EDGE = 2048;
+  // Crop zoom from FULL native sensor bitmap, then output crisp fast 1920px (zero mobile RAM stalls!)
+  const STILL_LONG_EDGE = 1920;
   const VIDEO_LONG_EDGE = 1600;
 
   if (fullResBitmap) {
@@ -358,55 +371,41 @@ export async function prepareCanvasFromDataUrl(
   };
 }
 
-function buildBokehMaskData(
+function buildBokehAuxData(
   sourceCanvas: HTMLCanvasElement,
-  params: PhotonicGradeParams
+  params: PhotonicGradeParams,
+  auxW: number,
+  auxH: number
 ): Uint8ClampedArray | null {
-  if (params.portraitBlur <= 0.06) return null;
-  const w = sourceCanvas.width;
-  const h = sourceCanvas.height;
-  const lw = Math.max(48, Math.round(w / 5));
-  const lh = Math.max(48, Math.round(h / 5));
+  if (params.portraitBlur <= 0.08) return null;
   const bokehRadius = clamp(
-    Math.round((8.0 - params.portraitFStop) * 0.78 * params.portraitBlur),
+    Math.round((8.0 - params.portraitFStop) * 0.72 * params.portraitBlur),
     2,
     6
   );
-  const bSmall = createCanvas(lw, lh);
-  const bSmallCtx = bSmall.getContext('2d');
-  if (bSmallCtx) {
-    bSmallCtx.filter = `blur(${bokehRadius}px)`;
-    bSmallCtx.drawImage(sourceCanvas, 0, 0, lw, lh);
-  }
-  const bFull = createCanvas(w, h);
-  const bFullCtx = bFull.getContext('2d', { willReadFrequently: true });
-  if (!bFullCtx) return null;
-  bFullCtx.imageSmoothingEnabled = true;
-  bFullCtx.drawImage(bSmall, 0, 0, w, h);
-  return bFullCtx.getImageData(0, 0, w, h).data;
+  const bSmall = createCanvas(auxW, auxH);
+  const bSmallCtx = bSmall.getContext('2d', { willReadFrequently: true });
+  if (!bSmallCtx) return null;
+  bSmallCtx.filter = `blur(${bokehRadius}px)`;
+  bSmallCtx.drawImage(sourceCanvas, 0, 0, auxW, auxH);
+  return bSmallCtx.getImageData(0, 0, auxW, auxH).data;
 }
 
 /**
- * Generates a smooth broad illumination map (~25px real radius) on 1/5-res canvas
- * for true Apple Smart HDR adaptive local tone mapping & Deep Fusion clarity!
+ * Generates a compact 1/5-res broad illumination map (~750KB instead of 12MB)
+ * sampled bilinearly inside photonicCore for crisp Apple-style clarity & fast speed.
  */
-function buildClarityBaseData(sourceCanvas: HTMLCanvasElement): Uint8ClampedArray | null {
-  const w = sourceCanvas.width;
-  const h = sourceCanvas.height;
-  const lw = Math.max(48, Math.round(w / 5));
-  const lh = Math.max(48, Math.round(h / 5));
-  const cSmall = createCanvas(lw, lh);
-  const cSmallCtx = cSmall.getContext('2d');
-  if (cSmallCtx) {
-    cSmallCtx.filter = 'blur(5px)';
-    cSmallCtx.drawImage(sourceCanvas, 0, 0, lw, lh);
-  }
-  const cFull = createCanvas(w, h);
-  const cFullCtx = cFull.getContext('2d', { willReadFrequently: true });
-  if (!cFullCtx) return null;
-  cFullCtx.imageSmoothingEnabled = true;
-  cFullCtx.drawImage(cSmall, 0, 0, w, h);
-  return cFullCtx.getImageData(0, 0, w, h).data;
+function buildClarityAuxData(
+  sourceCanvas: HTMLCanvasElement,
+  auxW: number,
+  auxH: number
+): Uint8ClampedArray | null {
+  const cSmall = createCanvas(auxW, auxH);
+  const cSmallCtx = cSmall.getContext('2d', { willReadFrequently: true });
+  if (!cSmallCtx) return null;
+  cSmallCtx.filter = 'blur(5px)';
+  cSmallCtx.drawImage(sourceCanvas, 0, 0, auxW, auxH);
+  return cSmallCtx.getImageData(0, 0, auxW, auxH).data;
 }
 
 export async function applyPhotonicPipelineAsync(
@@ -420,8 +419,10 @@ export async function applyPhotonicPipelineAsync(
   const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
   if (!srcCtx) return sourceCanvas;
 
-  const bokehData = buildBokehMaskData(sourceCanvas, params);
-  const clarityData = buildClarityBaseData(sourceCanvas);
+  const auxW = Math.max(48, Math.round(w / 5));
+  const auxH = Math.max(48, Math.round(h / 5));
+  const bokehData = buildBokehAuxData(sourceCanvas, params, auxW, auxH);
+  const clarityData = buildClarityAuxData(sourceCanvas, auxW, auxH);
   const srcData = srcCtx.getImageData(0, 0, w, h).data;
 
   const resultBytes = await runPhotonicPipelineAsync({
@@ -430,6 +431,8 @@ export async function applyPhotonicPipelineAsync(
     clarityData,
     width: w,
     height: h,
+    auxWidth: auxW,
+    auxHeight: auxH,
     params,
     focusPoint,
     isNightMode,
@@ -457,8 +460,10 @@ export function applyPhotonicPipeline(
   const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
   if (!outCtx || !srcCtx) return sourceCanvas;
 
-  const bokehData = buildBokehMaskData(sourceCanvas, params);
-  const clarityData = buildClarityBaseData(sourceCanvas);
+  const auxW = Math.max(48, Math.round(w / 5));
+  const auxH = Math.max(48, Math.round(h / 5));
+  const bokehData = buildBokehAuxData(sourceCanvas, params, auxW, auxH);
+  const clarityData = buildClarityAuxData(sourceCanvas, auxW, auxH);
   const srcData = srcCtx.getImageData(0, 0, w, h).data;
   const resultBytes = processPhotonicBuffer({
     srcData,
@@ -466,6 +471,8 @@ export function applyPhotonicPipeline(
     clarityData,
     width: w,
     height: h,
+    auxWidth: auxW,
+    auxHeight: auxH,
     params,
     focusPoint,
     isNightMode,

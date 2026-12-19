@@ -34,7 +34,15 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
+app.options('/api/camera/ai-enhance', (_req: Request, res: Response) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.status(204).end();
+});
+
 app.post('/api/camera/ai-enhance', async (req: Request, res: Response) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
   try {
     const body = req.body as Partial<AiCameraTuneRequest>;
     if (!body?.imageBase64 || typeof body.imageBase64 !== 'string') {

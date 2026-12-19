@@ -4,6 +4,7 @@ import type { PhotonicGradeParams } from '../types/camera';
 interface PendingJob {
   resolve: (data: Uint8ClampedArray) => void;
   reject: (err: Error) => void;
+  timerId: number;
 }
 
 let workerInstance: Worker | null = null;
@@ -26,6 +27,7 @@ function getWorker(): Worker | null {
       const { id, ok, outBuffer, error } = ev.data;
       const job = pendingJobs.get(id);
       if (!job) return;
+      window.clearTimeout(job.timerId);
       pendingJobs.delete(id);
       if (ok && outBuffer) {
         job.resolve(new Uint8ClampedArray(outBuffer));
@@ -37,6 +39,7 @@ function getWorker(): Worker | null {
       workerFailed = true;
       workerInstance = null;
       for (const [, job] of pendingJobs) {
+        window.clearTimeout(job.timerId);
         job.reject(new Error('Worker crashed'));
       }
       pendingJobs.clear();
@@ -55,6 +58,8 @@ export async function runPhotonicPipelineAsync(options: {
   clarityData: Uint8ClampedArray | null;
   width: number;
   height: number;
+  auxWidth?: number;
+  auxHeight?: number;
   params: PhotonicGradeParams;
   focusPoint: FocusRegion;
   isNightMode?: boolean;
@@ -65,23 +70,31 @@ export async function runPhotonicPipelineAsync(options: {
     clarityData,
     width,
     height,
+    auxWidth,
+    auxHeight,
     params,
     focusPoint,
     isNightMode = false,
   } = options;
   const worker = getWorker();
 
-  if (!worker) {
-    return processPhotonicBuffer({
+  const runSync = () =>
+    processPhotonicBuffer({
       srcData,
       bokehData,
       clarityData,
       width,
       height,
+      auxWidth,
+      auxHeight,
       params,
       focusPoint,
       isNightMode,
     });
+
+  if (!worker) {
+    await new Promise((r) => window.requestAnimationFrame(() => r(undefined)));
+    return runSync();
   }
 
   const id = ++jobCounter;
@@ -92,9 +105,22 @@ export async function runPhotonicPipelineAsync(options: {
   if (bokehCopy) transferables.push(bokehCopy);
   if (clarityCopy) transferables.push(clarityCopy);
 
-  return new Promise<Uint8ClampedArray>((resolve, reject) => {
-    pendingJobs.set(id, { resolve, reject });
-    try {
+  try {
+    return await new Promise<Uint8ClampedArray>((resolve, reject) => {
+      const timerId = window.setTimeout(() => {
+        if (!pendingJobs.has(id)) return;
+        pendingJobs.delete(id);
+        workerFailed = true;
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        workerInstance = null;
+        reject(new Error('Worker timed out'));
+      }, 5500);
+
+      pendingJobs.set(id, { resolve, reject, timerId });
       worker.postMessage(
         {
           id,
@@ -103,26 +129,18 @@ export async function runPhotonicPipelineAsync(options: {
           clarityBuffer: clarityCopy,
           width,
           height,
+          auxWidth,
+          auxHeight,
           params,
           focusPoint,
           isNightMode,
         },
         transferables
       );
-    } catch {
-      pendingJobs.delete(id);
-      resolve(
-        processPhotonicBuffer({
-          srcData,
-          bokehData,
-          clarityData,
-          width,
-          height,
-          params,
-          focusPoint,
-          isNightMode,
-        })
-      );
-    }
-  });
+    });
+  } catch {
+    // Seamless main-thread fallback if Android WebView worker hangs or fails
+    await new Promise((r) => window.requestAnimationFrame(() => r(undefined)));
+    return runSync();
+  }
 }
