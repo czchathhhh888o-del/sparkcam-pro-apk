@@ -31,16 +31,16 @@ export function createDefaultGradeParams(mode: CameraMode, styleId: Photographic
   const style = PHOTOGRAPHIC_STYLES.find((s) => s.id === styleId) ?? PHOTOGRAPHIC_STYLES[0];
   return {
     exposureEv: style.toneBias,
-    highlightRecovery: mode === 'night' ? 0.35 : 0.45,
-    shadowLift: mode === 'night' ? 0.58 : 0.28,
-    contrast: 0.14 + style.contrastBias,
+    highlightRecovery: mode === 'night' ? 0.25 : 0.3,
+    shadowLift: mode === 'night' ? 0.48 : 0.18,
+    contrast: clamp(0.14 + style.contrastBias, 0, 0.5),
     clarity: mode === 'macro' ? 0.52 : mode === 'portrait' ? 0.24 : 0.38,
-    sharpness: mode === 'macro' ? 0.68 : 0.52,
-    denoise: mode === 'night' ? 0.66 : 0.28,
+    sharpness: mode === 'macro' ? 0.65 : 0.5,
+    denoise: mode === 'night' ? 0.6 : 0.22,
     warmth: style.warmthBias,
     tint: 0,
-    vibrance: styleId === 'film-noir' ? -1.0 : 0.16 + style.vibranceBias,
-    portraitBlur: mode === 'portrait' ? 0.72 : 0,
+    vibrance: styleId === 'film-noir' ? -1.0 : clamp(0.12 + style.vibranceBias, 0, 0.6),
+    portraitBlur: mode === 'portrait' ? 0.68 : 0,
     portraitFStop: mode === 'portrait' ? 2.2 : 5.6,
   };
 }
@@ -183,63 +183,55 @@ export function analyzeSourceFrame(
   const zoomRatio = clamp((zoomFactor - 1) / 9, 0, 1);
 
   let exposureEv = style.toneBias + manualEvOffset;
-  if (meanLuma < 80) {
-    exposureEv += clamp((80 - meanLuma) / 140, 0, 0.42);
-  } else if (meanLuma > 182) {
-    exposureEv -= clamp((meanLuma - 182) / 160, 0, 0.35);
+  if (meanLuma < 85) {
+    exposureEv += clamp((85 - meanLuma) / 140, 0, 0.48);
+  } else if (meanLuma > 188) {
+    exposureEv -= clamp((meanLuma - 188) / 150, 0, 0.34);
   }
   exposureEv = clamp(exposureEv, -1.2, 1.2);
 
-  // Only compress highlights gently when bright areas actually risk clipping
   const highlightRecovery = clamp(
-    0.25 + highlightClipPct * 0.03 + (scene === 'backlit-hdr' ? 0.22 : 0),
-    0.15,
-    0.78
-  );
-
-  // Lift shadows smoothly only when dark pixels actually need detail
-  const shadowLift = clamp(
-    0.16 + shadowClipPct * 0.02 + (scene === 'low-light' ? 0.32 : 0),
+    0.18 + highlightClipPct * 0.025 + (scene === 'backlit-hdr' ? 0.25 : 0),
     0.1,
-    0.75
+    0.65
   );
 
-  // Trust the Tecno sensor's hardware AWB! Only apply tiny style warmth & ultra-gentle cast trim
-  const subtleCastTrim =
-    rbRatio > 1.32 || rbRatio < 0.78
-      ? clamp((1.05 - rbRatio) * 0.08, -0.06, 0.06)
-      : 0;
-  const warmth = clamp(style.warmthBias + subtleCastTrim, -0.22, 0.22);
+  const shadowLift = clamp(
+    0.12 + shadowClipPct * 0.018 + (scene === 'low-light' ? 0.34 : 0),
+    0.05,
+    0.65
+  );
+
+  const warmth = clamp(style.warmthBias, -0.32, 0.32);
   const tint = 0;
 
-  // Clean chroma denoise increases with zoom/low-light; sharpness stays natural & halo-free
   const denoise = clamp(
-    (scene === 'low-light' ? 0.58 : 0.22) + zoomRatio * 0.35,
-    0.12,
-    0.82
+    (scene === 'low-light' ? 0.58 : 0.18) + zoomRatio * 0.34,
+    0.08,
+    0.76
   );
   const sharpness = clamp(
-    (mode === 'macro' ? 0.68 : 0.52) + zoomRatio * 0.22,
-    0.28,
-    0.88
+    (mode === 'macro' ? 0.68 : 0.5) + zoomRatio * 0.28,
+    0.25,
+    0.92
   );
   const clarity = clamp(
-    (scene === 'portrait-skin' ? 0.24 : 0.4) + zoomRatio * 0.12,
+    (scene === 'portrait-skin' ? 0.24 : 0.38) + zoomRatio * 0.16,
     0.15,
-    0.62
+    0.68
   );
   const contrast = clamp(
-    0.14 + style.contrastBias + (scene === 'low-light' ? -0.02 : 0.05),
-    -0.1,
-    0.36
+    0.14 + style.contrastBias,
+    0,
+    0.52
   );
   const vibrance =
     styleId === 'film-noir'
       ? -1.0
       : clamp(
-          0.14 + style.vibranceBias + (scene === 'landscape-sky' ? 0.09 : 0) - (scene === 'portrait-skin' ? 0.03 : 0),
-          0,
-          0.42
+          0.12 + style.vibranceBias + (scene === 'landscape-sky' ? 0.08 : 0),
+          0.08,
+          0.62
         );
 
   const recommendedParams: PhotonicGradeParams = {
@@ -254,7 +246,7 @@ export function analyzeSourceFrame(
     tint,
     vibrance,
     portraitBlur: mode === 'portrait' ? 0.68 : 0,
-    portraitFStop: mode === 'portrait' ? 2.4 : 5.6,
+    portraitFStop: mode === 'portrait' ? 2.2 : 5.6,
   };
 
   let autoSummaryEn = 'Natural Smart HDR · Clean highlights & rich contrast';

@@ -30,8 +30,8 @@ export function ZoomDialControl({
             type="range"
             aria-label="Precision zoom slider"
             min={0.6}
-            max={12}
-            step={0.1}
+            max={50}
+            step={0.2}
             value={zoom}
             onChange={(e) => onChangeZoom(parseFloat(e.target.value))}
             className="studio-range w-full accent-[#F59E0B]"
@@ -44,7 +44,8 @@ export function ZoomDialControl({
 
       <div className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/10 overflow-x-auto max-w-full">
         {ZOOM_PRESETS.map((preset) => {
-          const isActive = Math.abs(zoom - preset) < (preset >= 10 ? 1.5 : 0.25);
+          const isActive =
+            Math.abs(zoom - preset) < (preset >= 25 ? 4 : preset >= 10 ? 2 : preset >= 5 ? 0.8 : 0.3);
           const isSuperRes = preset > maxHardwareZoom;
           return (
             <button

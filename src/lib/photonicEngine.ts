@@ -181,15 +181,18 @@ export async function captureBurstAndMerge(options: {
           }
         }
         const blob = await ic.takePhoto(photoSettings).catch(() => ic.takePhoto!());
-        fullResBitmap = await createImageBitmap(blob);
+        fullResBitmap = await createImageBitmap(blob, {
+          imageOrientation: 'from-image',
+        }).catch(() => createImageBitmap(blob));
       }
     } catch {
       fullResBitmap = null;
     }
   }
 
-  const STILL_LONG_EDGE = 3072;
-  const VIDEO_LONG_EDGE = 1920;
+  // Crop zoom from FULL native sensor bitmap, then output crisp fast 2048px (avoids 200MB RAM mobile stalls!)
+  const STILL_LONG_EDGE = 2048;
+  const VIDEO_LONG_EDGE = 1600;
 
   if (fullResBitmap) {
     const bmpW = fullResBitmap.width;
@@ -326,7 +329,7 @@ export async function prepareCanvasFromDataUrl(
   });
 
   const aspect = img.naturalWidth / Math.max(1, img.naturalHeight);
-  const maxLong = 2560;
+  const maxLong = 2048;
   let outW = img.naturalWidth;
   let outH = img.naturalHeight;
   if (outW >= outH && outW > maxLong) {

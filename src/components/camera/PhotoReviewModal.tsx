@@ -41,7 +41,7 @@ export function PhotoReviewModal({
   onUpdatePhoto,
   onDeletePhoto,
 }: PhotoReviewModalProps) {
-  const [splitPct, setSplitPct] = useState(24);
+  const [splitPct, setSplitPct] = useState(0);
   const [inspectZoom, setInspectZoom] = useState(false);
   const [showEditor, setShowEditor] = useState(false);
   const [draftParams, setDraftParams] = useState<PhotonicGradeParams | null>(null);
@@ -58,7 +58,7 @@ export function PhotoReviewModal({
   useEffect(() => {
     if (photo) {
       setDraftParams({ ...photo.gradeParams });
-      setSplitPct(24);
+      setSplitPct(0);
       setInspectZoom(false);
       setSavedNotice(false);
       setIsPlayingLive(false);
@@ -126,10 +126,10 @@ export function PhotoReviewModal({
     if (!preset || !draftParams) return;
     const next: PhotonicGradeParams = {
       ...draftParams,
-      exposureEv: Math.max(-1.5, Math.min(1.5, preset.toneBias)),
+      exposureEv: Math.max(-1.2, Math.min(1.2, preset.toneBias)),
       warmth: preset.warmthBias,
-      vibrance: styleId === 'film-noir' ? -1.0 : 0.14 + preset.vibranceBias,
-      contrast: 0.1 + preset.contrastBias,
+      vibrance: styleId === 'film-noir' ? -1.0 : 0.12 + preset.vibranceBias,
+      contrast: 0.14 + preset.contrastBias,
     };
     setDraftParams(next);
     void handleReprocess(next, styleId);

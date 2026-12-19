@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import {
   CAMERA_MODES,
+  PHOTOGRAPHIC_STYLES,
   SCENE_LABELS,
   getCopy,
 } from './data/cameraCopy';
@@ -262,9 +263,17 @@ export function App() {
           video: {
             facingMode: { ideal: targetFacing },
             width: { ideal: 1920 },
-            height: { ideal: 1440 },
-            aspectRatio: { ideal: 4 / 3 },
-            frameRate: { ideal: 60, min: 30 },
+            height: { ideal: 1080 },
+            frameRate: { ideal: 60 },
+          },
+        },
+        {
+          audio: false,
+          video: {
+            facingMode: { ideal: targetFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30 },
           },
         },
         {
@@ -274,15 +283,6 @@ export function App() {
             width: { ideal: 1280 },
             height: { ideal: 960 },
             aspectRatio: { ideal: 4 / 3 },
-            frameRate: { ideal: 30 },
-          },
-        },
-        {
-          audio: false,
-          video: {
-            facingMode: { ideal: targetFacing },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
             frameRate: { ideal: 30 },
           },
         },
@@ -644,7 +644,7 @@ export function App() {
       const nextZoom = clamp(
         Math.round(pinchStartZoomRef.current * ratio * 10) / 10,
         0.6,
-        12
+        50
       );
       setZoom(nextZoom);
     }
@@ -728,7 +728,7 @@ export function App() {
             const res = await fetch('/api/camera/ai-enhance', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              signal: AbortSignal.timeout(4000),
+              signal: AbortSignal.timeout(12000),
               body: JSON.stringify({
                 imageBase64: previewDataUrl,
                 mimeType: 'image/jpeg',
@@ -750,35 +750,50 @@ export function App() {
                 warmth: number;
                 tint: number;
                 vibrance: number;
+                sceneLabelEn?: string;
+                sceneLabelUr?: string;
                 noteEn: string;
                 noteUr: string;
               };
               usedParams = {
                 ...activeParams,
-                exposureEv: clamp(
-                  activeParams.exposureEv * 0.4 + aiProfile.exposureEv * 0.6,
-                  -0.75,
-                  0.75
-                ),
-                highlightRecovery: clamp(aiProfile.highlightRecovery, 0.1, 0.72),
-                shadowLift: clamp(aiProfile.shadowLift, 0.08, 0.68),
-                contrast: clamp(aiProfile.contrast, -0.1, 0.34),
-                clarity: clamp(aiProfile.clarity, 0.14, 0.6),
+                exposureEv: clamp(aiProfile.exposureEv, -0.9, 0.9),
+                highlightRecovery: clamp(aiProfile.highlightRecovery, 0.1, 0.65),
+                shadowLift: clamp(aiProfile.shadowLift, 0.05, 0.65),
+                contrast: clamp(aiProfile.contrast, 0, 0.42),
+                clarity: clamp(aiProfile.clarity, 0.12, 0.68),
                 sharpness: clamp(aiProfile.sharpness, 0.3, 0.85),
-                denoise: clamp(aiProfile.denoise, 0.12, 0.78),
-                warmth: clamp(aiProfile.warmth, -0.16, 0.16),
-                tint: clamp(aiProfile.tint, -0.06, 0.06),
+                denoise: clamp(aiProfile.denoise, 0.1, 0.72),
+                warmth: clamp(aiProfile.warmth, -0.22, 0.22),
+                tint: clamp(aiProfile.tint, -0.08, 0.08),
                 vibrance:
                   styleId === 'film-noir'
                     ? -1.0
-                    : clamp(aiProfile.vibrance, 0, 0.38),
+                    : clamp(aiProfile.vibrance, 0, 0.48),
               };
               aiUsed = true;
               aiNoteEn = aiProfile.noteEn;
               aiNoteUr = aiProfile.noteUr;
+              showToast(
+                `AI Pro: ${lang === 'ur' ? aiProfile.sceneLabelUr || aiProfile.noteUr : aiProfile.sceneLabelEn || aiProfile.noteEn}`,
+                2800
+              );
+            } else {
+              let errText = `HTTP ${res.status}`;
+              try {
+                const errJson = (await res.json()) as { error?: string };
+                if (errJson.error) errText = errJson.error;
+              } catch {
+                // ignore parse failure
+              }
+              showToast(`AI Pro fallback: ${errText}`, 3400);
             }
-          } catch {
-            // Offline/timeout fallback uses crisp local Photonic DSP
+          } catch (aiErr) {
+            const reason =
+              aiErr instanceof Error && aiErr.name === 'TimeoutError'
+                ? 'Request timed out'
+                : 'Offline / server unavailable';
+            showToast(`AI Pro fallback: ${reason}`, 3200);
           }
         }
 
@@ -844,8 +859,10 @@ export function App() {
       detectedFace,
       focusBox.x,
       focusBox.y,
+      lang,
       manualParams,
       mode,
+      showToast,
       styleId,
       telemetry,
       zoom,
@@ -872,7 +889,7 @@ export function App() {
       const burstCount =
         mode === 'night'
           ? 3
-          : telemetry?.scene === 'low-light' || digitalZoom >= 2
+          : telemetry?.scene === 'low-light' || digitalZoom >= 5
             ? 2
             : 1;
 
@@ -905,7 +922,7 @@ export function App() {
         startTime,
         preLiveFrames,
         postLiveFrames,
-        false
+        true
       );
     } catch (err) {
       setCaptureStage(null);
@@ -1041,7 +1058,61 @@ export function App() {
   }
 
   const sceneInfo = telemetry ? SCENE_LABELS[telemetry.scene] : SCENE_LABELS.balanced;
+  const activeStyleInfo = useMemo(
+    () => PHOTOGRAPHIC_STYLES.find((s) => s.id === styleId) ?? PHOTOGRAPHIC_STYLES[0],
+    [styleId]
+  );
   const isLevel = horizonDeg !== null && Math.abs(horizonDeg) <= 1.6;
+
+  // Lightweight GPU-composited live CSS filter so every filter, Auto AI toggle, and manual slider visibly updates immediately
+  const liveFilterCss = useMemo(() => {
+    const styleFilters: Record<PhotographicStyleId, string | null> = {
+      standard: null,
+      'rich-contrast': 'contrast(1.22) saturate(1.16) brightness(0.97)',
+      vibrant: 'contrast(1.14) saturate(1.42) brightness(1.04)',
+      warm: 'contrast(1.1) saturate(1.22) sepia(0.22) brightness(1.03)',
+      cool: 'contrast(1.12) saturate(1.16) hue-rotate(-10deg) brightness(1.02)',
+      cinema: 'contrast(1.24) saturate(1.18) sepia(0.14) hue-rotate(-8deg) brightness(0.96)',
+      'film-noir': 'grayscale(1) contrast(1.34) brightness(0.98)',
+    };
+
+    const parts: string[] = [];
+    const baseStyle = styleFilters[styleId];
+    if (baseStyle) {
+      parts.push(baseStyle);
+    } else if (!autoIntelligence) {
+      // Reflect manual studio sliders live in preview when Auto AI is switched off
+      const b = clamp(1 + manualParams.exposureEv * 0.28, 0.65, 1.45);
+      const c = clamp(1 + manualParams.contrast * 0.65, 0.75, 1.5);
+      const s = clamp(1 + manualParams.vibrance * 0.9, 0, 1.85);
+      if (Math.abs(b - 1) > 0.02 || Math.abs(c - 1) > 0.02 || Math.abs(s - 1) > 0.02) {
+        parts.push(`brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})`);
+      }
+      if (Math.abs(manualParams.warmth) > 0.04) {
+        if (manualParams.warmth > 0) {
+          parts.push(`sepia(${clamp(manualParams.warmth * 0.65, 0, 0.35).toFixed(2)})`);
+        } else {
+          parts.push(`hue-rotate(${clamp(manualParams.warmth * 45, -18, 0).toFixed(0)}deg)`);
+        }
+      }
+    } else {
+      // Subtle Auto Intelligence live preview boost tailored to detected scene
+      const sceneBoost = telemetry?.scene === 'low-light'
+        ? 'brightness(1.08) contrast(1.08) saturate(1.12)'
+        : telemetry?.scene === 'landscape-sky'
+          ? 'contrast(1.08) saturate(1.24)'
+          : telemetry?.scene === 'portrait-skin'
+            ? 'contrast(1.06) saturate(1.1) brightness(1.03)'
+            : 'contrast(1.06) saturate(1.14)';
+      parts.push(sceneBoost);
+    }
+
+    if (Math.abs(manualEvOffset) > 0.04 && (styleId !== 'standard' || autoIntelligence)) {
+      parts.push(`brightness(${clamp(1 + manualEvOffset * 0.26, 0.68, 1.42).toFixed(2)})`);
+    }
+
+    return parts.length > 0 ? parts.join(' ') : undefined;
+  }, [styleId, autoIntelligence, telemetry?.scene, manualEvOffset, manualParams]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#050608] text-[#F5F7FA]">
@@ -1258,6 +1329,10 @@ export function App() {
                 <>
                   <div className="text-xs font-medium text-[#F59E0B] truncate">
                     {lang === 'ur' ? sceneInfo.ur : sceneInfo.en}
+                    {styleId !== 'standard'
+                      ? ` · ${lang === 'ur' ? activeStyleInfo.nameUr : activeStyleInfo.nameEn}`
+                      : ''}
+                    {aiProGrade ? ' · AI PRO' : ''}
                   </div>
                   <div className="text-[11px] font-mono-num text-white/75 truncate">
                     {zoom.toFixed(1)}× · {telemetry ? `${telemetry.colorTempKelvin}K` : 'Auto'} ·{' '}
@@ -1289,6 +1364,7 @@ export function App() {
                 cameraState === 'active' ? 'opacity-100' : 'opacity-0'
               }`}
               style={{
+                filter: liveFilterCss,
                 transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${digitalZoom * (mode === 'video' && videoEisEnabled ? 1.08 : 1)}) translateZ(0)`,
                 willChange: 'transform',
               }}
